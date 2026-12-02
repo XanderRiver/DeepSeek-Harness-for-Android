@@ -170,6 +170,38 @@ else
 fi
 ok "DSH 已就位"
 
+step "迁移 1.0 数据"
+OLD_DSH=/data/data/com.termux/files/home/.dsh
+if [ ! -d "$OLD_DSH" ]; then
+    ok "未发现 Termux 版数据，跳过"
+elif [ -d "$DHOME/.dsh/sessions" ] || [ -f "$DHOME/.dsh/.credentials.yaml" ]; then
+    ok "2.0 已有数据，跳过迁移"
+else
+    mkdir -p "$DHOME/.dsh"
+    for f in .credentials.yaml .anonymous-user-id settings.yaml; do
+        if [ -f "$OLD_DSH/$f" ]; then
+            cp -f "$OLD_DSH/$f" "$DHOME/.dsh/$f" && ok "迁移 $f"
+        fi
+    done
+    for d in sessions storages; do
+        if [ -d "$OLD_DSH/$d" ]; then
+            cp -a "$OLD_DSH/$d" "$DHOME/.dsh/$d" && ok "迁移 $d"
+        fi
+    done
+    if [ -d "$DHOME/.dsh/sessions/--data-dsh-workspace--" ] && [ ! -d "$DHOME/.dsh/sessions/--workspace--" ]; then
+        mv "$DHOME/.dsh/sessions/--data-dsh-workspace--" "$DHOME/.dsh/sessions/--workspace--"
+        ok "会话目录重映射 --data-dsh-workspace-- -> --workspace--"
+    fi
+    find "$DHOME/.dsh/storages" -name '*.json' -type f 2>/dev/null | while read -r jf; do
+        sed -i 's#/data/dsh-workspace#/workspace#g; s#/data/data/com.termux/files/home#/root#g' "$jf"
+    done
+    if [ -d "$OLD_DSH/plugins" ]; then
+        cp -a "$OLD_DSH/plugins" "$DHOME/.dsh/plugins" 2>/dev/null \
+            && warn "插件源码已复制到 ~/.dsh/plugins：2.0 用 Alpine 版 Node，原生模块 ABI 不同，需在设置里重装插件"
+    fi
+    ok "1.0 数据迁移完成（会话 / 登录态 / 工作区路径已改写）"
+fi
+
 step "写入服务脚本"
 # 宿主机侧：挂载 + 进入 chroot 执行
 cat > "$BIN/boot.sh" <<'HOSTBOOT'
