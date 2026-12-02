@@ -78,6 +78,7 @@ chmod 755 /data/local 2>/dev/null
 # 早期版本在 $ROOTFS/workspace 是挂载点时执行 ln -sfn，把 /data/dsh-workspace
 # 链接进了它自己；随后 mount --bind 又跟着软链把 $WS 挂到 $WS 上，越积越多。
 mount_ws() {
+    mkdir -p "$WS" 2>/dev/null
     [ -L "$WS/dsh-workspace" ] && rm -f "$WS/dsh-workspace"
     n=0
     while [ "$n" -lt 300 ] && grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts; do
@@ -346,7 +347,8 @@ mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/d
 mountpoint -q "$ROOTFS/sys"  2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null
 mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
 
-# 工作区：先清自引用软链与历史叠加，再只挂一层（旧版本每修一次就多叠一层）
+# 工作区：目录不在就重建，再清自引用软链与历史叠加，只挂一层
+mkdir -p "$WS" 2>/dev/null
 [ -L "$WS/dsh-workspace" ] && rm -f "$WS/dsh-workspace"
 n=0
 while [ "$n" -lt 300 ] && grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts; do
