@@ -1,0 +1,217 @@
+package com.dsh.launcher;
+
+import android.view.View;
+
+/** 按钮点击 -> 转发到 Activity。命名类，避免匿名内部类。 */
+final class ButtonAction implements View.OnClickListener {
+
+    private final MainActivity act;
+    private final int action;
+
+    ButtonAction(MainActivity act, int action) {
+        this.act = act;
+        this.action = action;
+    }
+
+    public void onClick(View v) {
+        act.runAction(action);
+    }
+}
+
+/** UI 线程：设置状态文本。 */
+final class StatusTask implements Runnable {
+
+    private final MainActivity act;
+    private final String text;
+
+    StatusTask(MainActivity act, String text) {
+        this.act = act;
+        this.text = text;
+    }
+
+    public void run() {
+        act.setStatusText(text);
+    }
+}
+
+/** UI 线程：整体替换日志。 */
+final class LogTask implements Runnable {
+
+    private final MainActivity act;
+    private final String text;
+
+    LogTask(MainActivity act, String text) {
+        this.act = act;
+        this.text = text;
+    }
+
+    public void run() {
+        act.setLogText(text);
+    }
+}
+
+/** UI 线程：追加一行日志。 */
+final class AppendTask implements Runnable {
+
+    private final MainActivity act;
+    private final String text;
+
+    AppendTask(MainActivity act, String text) {
+        this.act = act;
+        this.text = text;
+    }
+
+    public void run() {
+        act.appendLogText(text);
+    }
+}
+
+/** UI 线程：打开 URL。 */
+final class LaunchTask implements Runnable {
+
+    private final MainActivity act;
+    private final String url;
+
+    LaunchTask(MainActivity act, String url) {
+        this.act = act;
+        this.url = url;
+    }
+
+    public void run() {
+        act.launchUrlNow(url);
+    }
+}
+
+/** 后台：问控制服务要状态。 */
+final class RefreshTask implements Runnable {
+
+    private final MainActivity act;
+
+    RefreshTask(MainActivity act) {
+        this.act = act;
+    }
+
+    public void run() {
+        int p = act.getPort();
+        if (!act.controlOnline()) {
+            act.setStatus("⚠ 控制服务未运行\n端口 " + MainActivity.CTRL_PORT + " 无响应\n"
+                    + "请在 Termux 执行：sh /data/local/tmp/start-control.sh");
+            act.setLog("控制服务离线，无法读取 DSH 状态。");
+            return;
+        }
+        String j = act.api("/status");
+        boolean up = MainActivity.jsonBool(j, "running") || act.portOpen(p);
+        String url = MainActivity.jsonStr(j, "url");
+        if (up) {
+            act.setStatus("● 运行中\n端口 " + p + (url.isEmpty() ? "" : "\n" + url));
+        } else {
+            act.setStatus("○ 未运行\n端口 " + p + " 无响应");
+        }
+        act.setLog(j);
+    }
+}
+
+/** 后台：让控制服务启动 DSH。 */
+final class StartTask implements Runnable {
+
+    private final MainActivity act;
+
+    StartTask(MainActivity act) {
+        this.act = act;
+    }
+
+    public void run() {
+        int p = act.getPort();
+        long t0 = System.currentTimeMillis();
+        String j = act.api("/start");
+        boolean up = MainActivity.jsonBool(j, "ok") || act.portOpen(p);
+        long dt = (System.currentTimeMillis() - t0) / 1000L;
+        String url = MainActivity.jsonStr(j, "url");
+        if (up) {
+            act.setStatus("● 已启动 · " + dt + "s" + (url.isEmpty() ? "" : "\n" + url));
+        } else {
+            act.setStatus("✕ 启动失败 · " + dt + "s\n看下方日志");
+        }
+        act.setLog(j);
+    }
+}
+
+/** 后台：让控制服务停止 DSH。 */
+final class StopTask implements Runnable {
+
+    private final MainActivity act;
+
+    StopTask(MainActivity act) {
+        this.act = act;
+    }
+
+    public void run() {
+        int p = act.getPort();
+        String j = act.api("/stop");
+        boolean up = act.portOpen(p);
+        act.setStatus(up ? "⚠ 仍在运行\n端口 " + p + " 仍有响应" : "○ 已停止");
+        act.setLog(j);
+    }
+}
+
+/** 后台：取 URL 并打开。 */
+final class OpenTask implements Runnable {
+
+    private final MainActivity act;
+
+    OpenTask(MainActivity act) {
+        this.act = act;
+    }
+
+    public void run() {
+        int p = act.getPort();
+        String url = act.readUrl();
+        if (url.isEmpty()) {
+            act.setStatus("✕ 没有可用 token\n先点「启动」再试");
+            act.setLog("open: /url 与 /status 都没取到 URL");
+            return;
+        }
+        act.appendLog("open → " + url);
+        act.launchUrl(url);
+    }
+}
+
+/** 后台：取 URL 复制到剪贴板。 */
+final class CopyTask implements Runnable {
+
+    private final MainActivity act;
+
+    CopyTask(MainActivity act) {
+        this.act = act;
+    }
+
+    public void run() {
+        String url = act.readUrl();
+        if (url.isEmpty()) {
+            act.setStatus("✕ 没有可用 token\n先点「启动」再试");
+            act.setLog("copy: /url 与 /status 都没取到 URL");
+            return;
+        }
+        act.copyToClipboard(url);
+        act.setStatus("● 运行中\n链接已复制\n" + url);
+        act.setLog(url);
+    }
+}
+
+/** UI 线程：写剪贴板 + Toast。 */
+final class ClipTask implements Runnable {
+
+    private final MainActivity act;
+    private final String url;
+
+    ClipTask(MainActivity act, String url) {
+        this.act = act;
+        this.url = url;
+    }
+
+    public void run() {
+        act.applyClipboard(url);
+        android.widget.Toast.makeText(act, "链接已复制到剪贴板",
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+}

@@ -1,0 +1,16 @@
+# 构建中间产物
+dist/.work/
+*.log
+
+# 本机 SDK
+build-tools/
+platform-34/
+*.zip
+
+# 编辑器 / 系统
+.vs/
+.idea/
+Thumbs.db
+desktop.ini
+node_modules/
+node_modules.orig/
