@@ -18,3 +18,4 @@ node_modules.orig/
 # build artifacts are published as Release assets only
 /dist/*.apk
 /dist/*.idsig
+installer/assets/rootfs.tar.gz

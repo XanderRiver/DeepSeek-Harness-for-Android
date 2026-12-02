@@ -16,10 +16,32 @@ ALPINE_VER=3.21
 ALPINE_REL=3.21.3
 TARBALL=alpine-minirootfs-$ALPINE_REL-aarch64.tar.gz
 
-step() { echo "STEP: $*"; }
-ok()   { echo "OK: $*"; }
-warn() { echo "WARN: $*"; }
-die()  { echo "FAIL: $*"; exit 1; }
+# 同时写一份到磁盘：万一 App 的 stdout 管道断了，日志还在
+TRACE=$TMP/dsh-install.trace
+: > "$TRACE" 2>/dev/null
+_say()  { echo "$1: $2"; }
+_verb() { echo "$1: $2" >> "$TRACE" 2>/dev/null; }
+step()  { _say STEP "$*"; }
+ok()    { _say OK "$*"; }
+warn()  { _say WARN "$*"; }
+die()  { _say FAIL "$*"; _say DONE "__DSH_DONE__ 1"; exit 1; }
+
+# 上一次卡住的实例还在的话先清掉，否则它会一直占着挂载点和进程
+SELF=$$
+for _p in /proc/[0-9]*; do
+    _pid=${_p#/proc/}
+    [ "$_pid" = "$SELF" ] && continue
+    _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
+    case "$_cmd" in
+        *dsh-install.sh*) kill -9 "$_pid" 2>/dev/null ;;
+    esac
+done
+
+# 卡住时靠这份 trace 定位（/data/local/tmp 下 shell 也能读）
+: > "$TMP/dsh-install.trace" 2>/dev/null
+PS4='+$LINENO '
+exec 2>>"$TMP/dsh-install.trace"
+set -x
 
 step "检查运行环境"
 [ "$(id -u)" = "0" ] || die "必须以 root 运行"
@@ -40,6 +62,12 @@ fi
 [ -n "$CHROOT" ] || die "系统缺少 chroot 命令"
 ok "chroot 可用（$CHROOT）"
 
+# chroot 里的 PATH 不会继承宿主，而宿主是 Android 的 /system/bin；
+# 不显式给 PATH，npm 的 #!/usr/bin/env node 会找不到 node，tail 之类也会缺。
+crun() {
+    $CHROOT "$ROOTFS" /bin/sh -c 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export HOME=/root; export LANG=C.UTF-8; exec "$@"' sh "$@"
+}
+
 step "准备目录"
 mkdir -p "$DH" "$DHOME" "$BIN" "$RUN" "$WS" "$ROOTFS"
 chmod 755 "$DH" "$DHOME" "$BIN" "$RUN" "$WS"
@@ -47,7 +75,7 @@ chmod 755 /data/local 2>/dev/null
 
 # ---------- 挂载 ----------
 mount_all() {
-    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/tmp" "$ROOTFS/opt"
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" "$ROOTFS/opt" "$ROOTFS/data/dsh-workspace"
 
     # 装了 dsh-system 模块时，把模块目录挂进 chroot，DSH 里就能用 dsh-sys
     if [ -d "$SYS_MOD" ]; then
@@ -69,9 +97,10 @@ mount_all() {
     if ! mountpoint -q "$ROOTFS/root" 2>/dev/null; then
         mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
     fi
-    if ! mountpoint -q "$ROOTFS/workspace" 2>/dev/null; then
-        mount --bind "$WS" "$ROOTFS/workspace" 2>/dev/null
+    if ! mountpoint -q "$ROOTFS/data/dsh-workspace" 2>/dev/null; then
+        mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null
     fi
+    ln -sfn /data/dsh-workspace "$ROOTFS/workspace" 2>/dev/null
     chmod 1777 "$ROOTFS/tmp" 2>/dev/null
 
     if [ -d "$ROOTFS/proc/1" ]; then
@@ -103,32 +132,63 @@ write_resolv() {
 
 # ---------- rootfs ----------
 step "安装 Alpine rootfs"
-if [ -x "$ROOTFS/bin/sh" ] && [ -f "$ROOTFS/etc/alpine-release" ]; then
+if { [ -e "$ROOTFS/bin/sh" ] || [ -L "$ROOTFS/bin/sh" ]; } && [ -f "$ROOTFS/etc/alpine-release" ]; then
     ok "rootfs 已存在（$(cat "$ROOTFS/etc/alpine-release" 2>/dev/null)），跳过下载"
 else
-    M1="https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
-    M2="https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
-    M3="https://mirrors.aliyun.com/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
-    rm -f "$TMP/$TARBALL"
+    # App 会把安装包内置的 rootfs 释放到这里；系统 shell 里没有 curl/wget，
+    # 所以这条路径是常态，联网下载只是兜底。
+    SRC=$TMP/alpine-rootfs.tar.gz
     GOT=""
-    for u in "$M1" "$M2" "$M3"; do
-        echo "  - 尝试 $(echo "$u" | cut -d/ -f3)"
-        if curl -4 -sL --retry 2 --connect-timeout 20 --max-time 600 -o "$TMP/$TARBALL" "$u"; then
-            if [ -s "$TMP/$TARBALL" ] && [ "$(wc -c < "$TMP/$TARBALL")" -gt 2000000 ]; then
+    if [ -f "$SRC" ] && [ "$(wc -c < "$SRC" 2>/dev/null || echo 0)" -gt 2000000 ]; then
+        ok "使用内置 rootfs 包（$(wc -c < "$SRC") 字节）"
+        GOT="local"
+    fi
+
+    if [ -z "$GOT" ]; then
+        M1="https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+        M2="https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+        M3="https://mirrors.aliyun.com/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+        DL=""
+        if command -v curl >/dev/null 2>&1; then
+            DL=curl
+        elif command -v wget >/dev/null 2>&1; then
+            DL=wget
+        elif [ -x /data/adb/ksu/bin/busybox ] && /data/adb/ksu/bin/busybox --list 2>/dev/null | grep -qx wget; then
+            DL=/data/adb/ksu/bin/busybox
+        fi
+        [ -n "$DL" ] || die "系统没有 curl/wget，且安装包未自带 rootfs"
+
+        rm -f "$SRC"
+        for u in "$M1" "$M2" "$M3"; do
+            echo "  - 尝试 $(echo "$u" | cut -d/ -f3)"
+            if [ "$DL" = "curl" ]; then
+                curl -4 -sL --retry 2 --connect-timeout 20 --max-time 600 -o "$SRC" "$u" || continue
+            elif [ "$DL" = "wget" ]; then
+                wget -q -O "$SRC" "$u" || continue
+            else
+                "$DL" wget -q -O "$SRC" "$u" || continue
+            fi
+            if [ -s "$SRC" ] && [ "$(wc -c < "$SRC")" -gt 2000000 ]; then
                 GOT="$u"
                 break
             fi
-        fi
-    done
-    [ -n "$GOT" ] || die "rootfs 下载失败，检查网络"
-    ok "已下载 $(wc -c < "$TMP/$TARBALL") 字节"
+        done
+        [ -n "$GOT" ] || die "rootfs 下载失败，检查网络"
+        ok "已下载 $(wc -c < "$SRC") 字节"
+    fi
 
     rm -rf "$ROOTFS"
     mkdir -p "$ROOTFS"
-    gzip -dc "$TMP/$TARBALL" | tar xf - -C "$ROOTFS" 2>/dev/null
-    [ -x "$ROOTFS/bin/sh" ] || die "rootfs 解包失败"
-    rm -f "$TMP/$TARBALL"
-    ok "rootfs 就位"
+    if ! tar -xzf "$SRC" -C "$ROOTFS" 2>/dev/null; then
+        warn "tar -z 解包失败，改用 gzip|tar"
+        gzip -dc "$SRC" | tar xf - -C "$ROOTFS" || die "rootfs 解包失败"
+    fi
+    # Alpine 的 /bin/sh 是指向 /bin/busybox 的绝对软链，用 -f/-x 检查会跟随到宿主根、
+    # 必然失败；这里只确认条目本身存在。
+    if [ ! -e "$ROOTFS/bin/sh" ] && [ ! -L "$ROOTFS/bin/sh" ]; then
+        die "rootfs 解包后缺少 /bin/sh（$ROOTFS 内容：$(ls "$ROOTFS" 2>/dev/null | head -5)）"
+    fi
+    ok "rootfs 就位（$(ls "$ROOTFS" | wc -l) 个顶层条目）"
 fi
 
 mount_all
@@ -139,7 +199,7 @@ cat > "$ROOTFS/etc/apk/repositories" <<REPOEOF
 https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/main
 https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/community
 REPOEOF
-if ! $CHROOT "$ROOTFS" /sbin/apk update >/dev/null 2>&1; then
+if ! crun /sbin/apk update >/dev/null 2>&1; then
     warn "镜像源更新失败，回退官方源"
     cat > "$ROOTFS/etc/apk/repositories" <<REPOEOF
 https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main
@@ -149,33 +209,64 @@ fi
 ok "软件源已配置"
 
 step "安装 Node.js 与基础工具"
-if $CHROOT "$ROOTFS" /usr/bin/node -v >/dev/null 2>&1; then
-    ok "node 已安装（$($CHROOT "$ROOTFS" /usr/bin/node -v 2>/dev/null)）"
+if crun /usr/bin/node -v >/dev/null 2>&1; then
+    ok "node 已安装（$(crun /usr/bin/node -v 2>/dev/null)）"
 else
     echo "  - apk add nodejs npm git ripgrep（约 30 MB）"
-    $CHROOT "$ROOTFS" /sbin/apk add --no-cache nodejs npm git ripgrep >/dev/null 2>&1
+    crun /sbin/apk add --no-cache nodejs npm git ripgrep >/dev/null 2>&1
 fi
-$CHROOT "$ROOTFS" /usr/bin/node -v >/dev/null 2>&1 || {
+crun /usr/bin/node -v >/dev/null 2>&1 || {
     warn "node 启动失败，重试一次"
-    $CHROOT "$ROOTFS" /sbin/apk add --no-cache --force-broken-world nodejs >/dev/null 2>&1
+    crun /sbin/apk add --no-cache --force-broken-world nodejs >/dev/null 2>&1
 }
-NODE_V=$($CHROOT "$ROOTFS" /usr/bin/node -v 2>&1)
+NODE_V=$(crun /usr/bin/node -v 2>&1)
 [ -n "$NODE_V" ] || die "node 无法运行：$NODE_V"
 ok "node $NODE_V"
 
-NPM_V=$($CHROOT "$ROOTFS" /usr/bin/npm -v 2>&1)
+NPM_V=$(crun /usr/bin/npm -v 2>&1)
 [ -n "$NPM_V" ] || die "npm 无法运行"
 ok "npm $NPM_V"
 
 step "安装 DSH"
 DSH_BIN=/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
-if $CHROOT "$ROOTFS" /bin/sh -c "test -f $DSH_BIN"; then
+if crun /bin/sh -c "test -f $DSH_BIN"; then
     ok "DSH 已存在"
 else
-    echo "  - npm install（可能耗时数分钟）"
-    $CHROOT "$ROOTFS" /bin/sh -c \
-        "cd /root && HOME=/root npm i -g --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh 2>&1 | tail -3"
-    $CHROOT "$ROOTFS" /bin/sh -c "test -f $DSH_BIN" || die "DSH 安装失败"
+    # npm 卡住时最需要知道的是「到底谁连不上、报了什麼」，先把两个源探一遍
+    cat > "$DHOME/netcheck.js" <<'NETEOF'
+const targets = [
+  ['npmmirror', 'https://registry.npmmirror.com/@deepseek-ai%2fdsh'],
+  ['npmjs', 'https://registry.npmjs.org/@deepseek-ai%2fdsh']
+];
+(async () => {
+  for (const [name, url] of targets) {
+    const t = Date.now();
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const txt = await r.text();
+      console.log(`NET: ${name} ${r.status} ${txt.length}B ${Date.now() - t}ms`);
+    } catch (e) {
+      console.log(`NET: ${name} 失败 ${e.name} ${String(e.message).slice(0, 90)} ${Date.now() - t}ms`);
+    }
+  }
+})();
+NETEOF
+    crun /usr/bin/node /root/netcheck.js >>"$TRACE" 2>&1
+    # 这个包只有预发布版（0.2.x-rc.x），用 `@*` 这种范围装不上，必须指定版本或 dist-tag。
+    # 官方源在这台机器上会一路挂到超时，所以优先 npmmirror；输出一律写文件，界面只留结论。
+    NPMOPTS="i -g --prefix /usr --ignore-scripts --no-audit --no-fund --loglevel=error --fetch-timeout=60000 --fetch-retries=2"
+    npm_try() {
+        crun /bin/sh -c "cd /root && HOME=/root timeout 600 npm $NPMOPTS --registry=$1 $2 > /tmp/npm.log 2>&1" >/dev/null 2>&1
+        crun /bin/sh -c "test -f $DSH_BIN" >/dev/null 2>&1
+    }
+    if npm_try https://registry.npmmirror.com @deepseek-ai/dsh@0.2.2-rc.5; then
+        ok "DSH 已安装（npmmirror）"
+    elif npm_try https://registry.npmjs.org @deepseek-ai/dsh@latest; then
+        ok "DSH 已安装（官方源）"
+    else
+        crun /bin/sh -c "tail -6 /tmp/npm.log" 2>/dev/null >>"$TRACE"
+        die "DSH 下载失败，详细日志见 /data/local/tmp/dsh-install.log"
+    fi
 fi
 ok "DSH 已就位"
 
@@ -197,12 +288,15 @@ else
             cp -a "$OLD_DSH/$d" "$DHOME/.dsh/$d" && ok "迁移 $d"
         fi
     done
-    if [ -d "$DHOME/.dsh/sessions/--data-dsh-workspace--" ] && [ ! -d "$DHOME/.dsh/sessions/--workspace--" ]; then
-        mv "$DHOME/.dsh/sessions/--data-dsh-workspace--" "$DHOME/.dsh/sessions/--workspace--"
-        ok "会话目录重映射 --data-dsh-workspace-- -> --workspace--"
+    # 早期版本把目录名改成了 --workspace--，但会话文件头里记的 cwd 是 /data/dsh-workspace，
+    # 身份对不上会抛 corrupt session log，并让 workspaceRegistry 卡在 pending（界面工作区为空）。
+    if [ -d "$DHOME/.dsh/sessions/--workspace--" ] && [ ! -d "$DHOME/.dsh/sessions/--data-dsh-workspace--" ]; then
+        mv "$DHOME/.dsh/sessions/--workspace--" "$DHOME/.dsh/sessions/--data-dsh-workspace--"
+        ok "会话目录还原为 --data-dsh-workspace--"
     fi
+    # 不动 storages 里的路径：会话头、workspace 记录都按 /data/dsh-workspace 记身份，改了反而对不上
     find "$DHOME/.dsh/storages" -name '*.json' -type f 2>/dev/null | while read -r jf; do
-        sed -i 's#/data/dsh-workspace#/workspace#g; s#/data/data/com.termux/files/home#/root#g' "$jf"
+        sed -i 's#/data/data/com.termux/files/home#/root#g' "$jf"
     done
     if [ -d "$OLD_DSH/plugins" ]; then
         cp -a "$OLD_DSH/plugins" "$DHOME/.dsh/plugins" 2>/dev/null \
@@ -232,7 +326,7 @@ mountpoint -q "$ROOTFS/proc" 2>/dev/null || { mount --bind /proc "$ROOTFS/proc" 
 mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
 mountpoint -q "$ROOTFS/sys"  2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null
 mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
-mountpoint -q "$ROOTFS/workspace" 2>/dev/null || mount --bind "$WS" "$ROOTFS/workspace" 2>/dev/null
+mkdir -p "$ROOTFS/data/dsh-workspace" 2>/dev/null; mountpoint -q "$ROOTFS/data/dsh-workspace" 2>/dev/null || mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null; ln -sfn /data/dsh-workspace "$ROOTFS/workspace" 2>/dev/null
 if [ -d /data/adb/modules/dsh-system ]; then
     mkdir -p "$ROOTFS/opt/dsh-system"
     mountpoint -q "$ROOTFS/opt/dsh-system" 2>/dev/null || mount --bind /data/adb/modules/dsh-system "$ROOTFS/opt/dsh-system" 2>/dev/null
@@ -246,6 +340,20 @@ D1=$(getprop net.dns1 2>/dev/null); D2=$(getprop net.dns2 2>/dev/null)
 : > "$ROOTFS/etc/resolv.conf"
 for d in $DNS; do echo "nameserver $d" >> "$ROOTFS/etc/resolv.conf"; done
 
+{
+    echo "== time =="; date 2>/dev/null
+    echo "== DHOME =="; ls -a "$DHOME" 2>&1
+    echo "== .dsh =="; ls -a "$DHOME/.dsh" 2>&1
+    echo "== storages =="; ls -la "$DHOME/.dsh/storages" 2>&1
+    echo "== workspace.json =="; cat "$DHOME/.dsh/storages/workspace.json" 2>&1
+    echo "== stray /.dsh =="; ls -a "$ROOTFS/.dsh" 2>&1
+    echo "== rootfs/root =="; ls -a "$ROOTFS/root" 2>&1
+    echo "== workspace dir =="; ls -a "$ROOTFS/workspace" 2>&1
+} > /data/local/tmp/dsh-boot.txt 2>&1
+chmod 666 /data/local/tmp/dsh-boot.txt 2>/dev/null
+
+export HOME=/root
+export DSH_HOME=/root/.dsh
 exec $CHROOT "$ROOTFS" /bin/sh /root/boot.sh "$@"
 HOSTBOOT
 
@@ -288,7 +396,13 @@ for p in /proc/[0-9]*; do
 done
 sleep 1
 
-setsid $CHROOT "$ROOTFS" /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
+# HOME 必须显式给出：从 app / service.d 继承到的 HOME 是 /，dsh 会去读 /.dsh
+setsid $CHROOT "$ROOTFS" /usr/bin/env -i \
+    HOME=/root \
+    DSH_HOME=/root/.dsh \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8 \
+    /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
 echo $! > "$RUN/control.pid"
 chmod 666 "$RUN/control.log" "$RUN/control.pid" 2>/dev/null
 echo "CONTROL_STARTED"
@@ -299,6 +413,11 @@ chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh"
 # chroot 内：启动 / 停止
 cat > "$DHOME/boot.sh" <<'INBOOT'
 #!/bin/sh
+# 从 /data/adb/service.d 拉起时继承的是 init 的 HOME=/，
+# 不显式指定的话 dsh 会去读 /.dsh，界面就成了「工作区为空」。
+export HOME=/root
+export DSH_HOME=/root/.dsh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PORT=${1:-63615}
 HOST=${2:-127.0.0.1}
 RUN=/root/.dsh-run
@@ -306,11 +425,11 @@ LOG=$RUN/web.log
 PIDF=$RUN/web.pid
 DJS=/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
 
-mkdir -p "$RUN" /workspace "$HOME/.dsh-bin"
+mkdir -p "$RUN" /data/dsh-workspace "$HOME/.dsh-bin"
 if [ -x /opt/dsh-system/bin/dsh-sys-client ]; then
     ln -sf /opt/dsh-system/bin/dsh-sys-client "$HOME/.dsh-bin/dsh-sys" 2>/dev/null
 fi
-export PATH="$HOME/.dsh-bin:$PATH"
+export PATH="$HOME/.dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 if [ -f "$PIDF" ]; then
     OLD=$(cat "$PIDF" 2>/dev/null)
@@ -325,7 +444,7 @@ done
 sleep 1
 
 : > "$LOG"
-cd /workspace || exit 1
+cd /data/dsh-workspace || exit 1
 LAUNCH=setsid
 command -v setsid >/dev/null 2>&1 || LAUNCH=
 $LAUNCH /usr/bin/node "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
@@ -398,7 +517,7 @@ function readUrl() {
 }
 
 function run(script, args, cb) {
-  execFile('/bin/sh', [script].concat(args || []), { timeout: 180000 }, (err, stdout, stderr) => {
+  execFile('/bin/sh', [script].concat(args || []), { timeout: 180000, env: Object.assign({}, process.env, { HOME: '/root', DSH_HOME: '/root/.dsh' }) }, (err, stdout, stderr) => {
     cb(err, (stdout || '') + (stderr || ''));
   });
 }
@@ -431,6 +550,39 @@ const server = http.createServer((req, res) => {
   if (path === '/stop') {
     return run(STOP, [], (err, out) => send(200, { ok: !err, output: out.slice(-2000) }));
   }
+  if (path === '/diag') {
+    const fs = require('fs');
+    const q = new URL(req.url || '/', 'http://127.0.0.1');
+    const readPath = q.searchParams.get('read');
+    if (readPath) {
+      const ok = readPath.indexOf('/root/.dsh') === 0 || readPath.indexOf('/root/.dsh-run') === 0;
+      if (!ok) return send(403, { error: 'path not allowed' });
+      try { return send(200, { path: readPath, text: fs.readFileSync(readPath, 'utf8').slice(-8000) }); }
+      catch (e) { return send(200, { path: readPath, error: e.message }); }
+    }
+    const listPath = q.searchParams.get('ls');
+    if (listPath) {
+      const ok = listPath.indexOf('/root/.dsh') === 0 || listPath.indexOf('/root/.dsh-run') === 0;
+      if (!ok) return send(403, { error: 'path not allowed' });
+      try { return send(200, { path: listPath, entries: fs.readdirSync(listPath) }); }
+      catch (e) { return send(200, { path: listPath, error: e.message }); }
+    }
+    const look = (p) => {
+      try {
+        const st = fs.statSync(p);
+        let json = '';
+        try { json = fs.readFileSync(p + '/storages/workspace.json', 'utf8').slice(0, 1200); } catch (e) { json = 'ERR ' + e.message; }
+        return { path: p, mtime: st.mtime.toISOString(), owner: st.uid + ':' + st.gid, workspace: json };
+      } catch (e) { return { path: p, error: e.message }; }
+    };
+    return send(200, {
+      home: process.env.HOME || '',
+      dshHome: process.env.DSH_HOME || '',
+      cwd: process.cwd(),
+      pid: process.pid,
+      candidates: [look('/root/.dsh'), look('/.dsh')]
+    });
+  }
   send(404, { error: 'not found' });
 });
 
@@ -439,8 +591,8 @@ CTLEOF
 ok "控制服务已写入"
 
 step "生成 profile 与完整权限 patch"
-$CHROOT "$ROOTFS" /bin/sh -c \
-    "mkdir -p /root/.dsh/profiles/web && cd /workspace && HOME=/root DSH_HOME=/root/.dsh DSH_PERMISSION_MODE=danger-full-access /usr/bin/node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --dump-config </dev/null >/dev/null 2>&1"
+crun /bin/sh -c \
+    "mkdir -p /root/.dsh/profiles/web && cd /data/dsh-workspace && HOME=/root DSH_HOME=/root/.dsh DSH_PERMISSION_MODE=danger-full-access /usr/bin/node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --dump-config </dev/null >/dev/null 2>&1"
 
 mkdir -p "$DHOME/.dsh/profiles/web"
 cat > "$DHOME/.dsh/profiles/web/cordis.patch.yml" <<'PATCHEOF'
@@ -454,35 +606,22 @@ cat > "$DHOME/.dsh/profiles/web/cordis.patch.yml" <<'PATCHEOF'
 PATCHEOF
 ok "已硬编码 danger-full-access + approval never"
 
-step "预置工作区"
-mkdir -p "$DHOME/.dsh/storages"
-$CHROOT "$ROOTFS" /usr/bin/node -e '
-const fs = require("fs"), crypto = require("crypto");
-const f = process.argv[1], p = process.argv[2];
-let j = { unit: { name: "workspace", version: 2 },
-          global: { initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] },
-          tables: { workspaces: {} } };
-try { j = JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) {}
-j.global = j.global || {};
-j.global.workspaceIds = j.global.workspaceIds || [];
-j.tables = j.tables || {};
-j.tables.workspaces = j.tables.workspaces || {};
-const hit = Object.values(j.tables.workspaces).some(function (w) { return w && w.path === p; });
-if (hit) {
-  console.log("EXISTS");
-} else {
-  const id = crypto.randomUUID();
-  const now = new Date().toISOString();
-  const parts = p.split("/").filter(Boolean);
-  j.tables.workspaces[id] = { path: p, title: parts[parts.length - 1] || p,
-                              sessionIds: [], createdAt: now, updatedAt: now };
-  j.global.workspaceIds.push(id);
-  fs.writeFileSync(f, JSON.stringify(j, null, 2));
-  console.log("SEEDED");
-}
-' /root/.dsh/storages/workspace.json /workspace </dev/null
-ok "工作区 /workspace 已登记"
-
+step "准备工作区"
+mkdir -p /data/dsh-workspace 2>/dev/null || crun /bin/sh -c "mkdir -p /data/dsh-workspace"
+# 早期版本把会话目录改名成 --workspace--，会话头里的 cwd 仍是 /data/dsh-workspace，必须还原
+if [ -d "$DHOME/.dsh/sessions/--workspace--" ] && [ ! -d "$DHOME/.dsh/sessions/--data-dsh-workspace--" ]; then
+    mv "$DHOME/.dsh/sessions/--workspace--" "$DHOME/.dsh/sessions/--data-dsh-workspace--" && ok "会话目录已还原"
+fi
+# 清掉历史版本在 HOME=/ 时留下的游离配置目录（真正的数据在 /root/.dsh）
+if [ -d "$ROOTFS/.dsh" ]; then rm -rf "$ROOTFS/.dsh"; ok "已清理 /.dsh 残留"; fi
+ok "工作区目录 /data/dsh-workspace 就绪"
+# 登记默认工作区：路径必须与会话日志头里的 cwd 一致（/data/dsh-workspace），
+# 否则 workspaceRegistry 会因身份不符卡在 pending，界面就是「选择一个工作区开始」。
+if crun /usr/bin/node -e 'const fs=require("fs"),crypto=require("crypto");const dir="/root/.dsh/storages";fs.mkdirSync(dir,{recursive:true});const f=dir+"/workspace.json";const P="/data/dsh-workspace";let j;try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch(e){j={}}j.unit=j.unit||{name:"workspace",version:2};j.global=j.global||{};j.tables=j.tables||{};j.tables.workspaces=j.tables.workspaces||{};j.global.initialized=true;j.global.workspaceIds=j.global.workspaceIds||[];j.global.archivedSessionIds=j.global.archivedSessionIds||[];j.global.pinnedSessionIds=j.global.pinnedSessionIds||[];const ws=j.tables.workspaces;let id=Object.keys(ws).find(function(k){return ws[k]&&ws[k].path===P});if(!id){id=Object.keys(ws).find(function(k){return ws[k]&&ws[k].path==="/workspace"})}if(id){ws[id].path=P;if(!ws[id].sessionIds)ws[id].sessionIds=[]}else{id=crypto.randomUUID();ws[id]={path:P,title:"dsh-workspace",sessionIds:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()}}if(j.global.workspaceIds.indexOf(id)<0)j.global.workspaceIds.push(id);j.global.defaultWorkspaceId=id;fs.writeFileSync(f,JSON.stringify(j,null,2));console.log("WORKSPACE_READY "+P)' >/dev/null 2>&1; then
+    ok "工作区已登记为默认（/data/dsh-workspace）"
+else
+    warn "工作区登记失败，首次打开界面时请手动选择目录"
+fi
 step "写入开机自启"
 mkdir -p /data/adb/service.d
 cat > /data/adb/service.d/50-dsh.sh <<ATSEOF
@@ -500,11 +639,24 @@ sh "$BIN/start-control.sh"
 sh "$BIN/boot.sh" 2>&1 | tail -6
 
 step "校验"
-if $CHROOT "$ROOTFS" /usr/bin/node -e "const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+if crun /usr/bin/node -e "const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
     ok "DSH web 正在监听 63615"
 else
     warn "DSH web 未监听，请查看 $RUN/web.log"
 fi
 
 chmod 666 "$RUN"/* 2>/dev/null
-echo "DONE"
+
+# 诊断快照：写到独立文件，不污染界面日志
+ST=$TMP/dsh-state.txt
+{
+    echo "== sessions ==";  ls -1 "$DHOME/.dsh/sessions" 2>&1
+    echo "== sessions tree =="; find "$DHOME/.dsh/sessions" -maxdepth 3 2>&1 | head -40
+    echo "== storages =="; ls -l "$DHOME/.dsh/storages" 2>&1
+    echo "== workspace.json =="; cat "$DHOME/.dsh/storages/workspace.json" 2>&1
+    echo "== termux dsh =="; cat /data/data/com.termux/files/usr/lib/node_modules/@deepseek-ai/dsh/package.json 2>&1 | head -6
+    echo "== chroot dsh =="; cat "$ROOTFS/usr/lib/node_modules/@deepseek-ai/dsh/package.json" 2>&1 | head -6
+} > "$ST" 2>&1
+chmod 666 "$ST" 2>/dev/null
+
+_say DONE "__DSH_DONE__ 0"

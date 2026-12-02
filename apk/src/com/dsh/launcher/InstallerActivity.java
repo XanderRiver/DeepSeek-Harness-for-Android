@@ -25,6 +25,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 public class InstallerActivity extends Activity {
 
@@ -36,6 +38,16 @@ public class InstallerActivity extends Activity {
     static final String TMP_DIR = "/data/local/tmp";
     static final String INSTALL_SH = TMP_DIR + "/dsh-install.sh";
     static final String UNINSTALL_SH = TMP_DIR + "/dsh-uninstall.sh";
+    static final String ROOTFS_TARBALL = TMP_DIR + "/alpine-rootfs.tar.gz";
+    static final String LOG_INSTALL = TMP_DIR + "/dsh-install.log";
+    static final String LOG_UNINSTALL = TMP_DIR + "/dsh-uninstall.log";
+
+    /** Android 的 shell 里没有 curl/wget，rootfs 只能由 App 自己下。 */
+    static final String[] ROOTFS_URLS = {
+            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
+            "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
+            "https://mirrors.aliyun.com/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
+    };
 
     static final int MODE_FAILED = 0;
     static final int MODE_INSTALL = 1;
@@ -48,6 +60,7 @@ public class InstallerActivity extends Activity {
     TextView logView;
     ScrollView logScroll;
     Button actionButton;
+    TextView repairView;
     LinearLayout centerBox;
 
     String suPath = null;
@@ -121,6 +134,17 @@ public class InstallerActivity extends Activity {
         actionButton.setOnClickListener(new InstallerButton(this));
         centerBox.addView(actionButton);
 
+        // 已安装时出现的修复入口：重跑一遍安装脚本，把服务脚本/补丁刷新到最新
+        repairView = new TextView(this);
+        repairView.setText("重新安装（修复）");
+        repairView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        repairView.setTextColor(Color.parseColor("#8A8A93"));
+        repairView.setGravity(Gravity.CENTER);
+        repairView.setPadding(0, dp(18), 0, 0);
+        repairView.setVisibility(View.GONE);
+        repairView.setOnClickListener(new RepairClick(this));
+        centerBox.addView(repairView);
+
         root.addView(centerBox);
 
         logScroll = new ScrollView(this);
@@ -141,6 +165,10 @@ public class InstallerActivity extends Activity {
         root.addView(logScroll);
 
         setContentView(root);
+    }
+
+    void showRepair(final boolean show) {
+        ui.post(new RepairVisibilityPost(this, show));
     }
 
     int dp(int v) {
@@ -245,6 +273,102 @@ public class InstallerActivity extends Activity {
             return out + err;
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    /**
+     * 保证 /data/local/tmp/alpine-rootfs.tar.gz 就位。
+     * 优先用安装包里自带的 rootfs（3.8 MB，随 APK 一起发），
+     * 万一取不到再走网络下载——系统 shell 里没有 curl/wget，只能 App 自己下。
+     */
+    boolean prepareRootfs() {
+        String size = runSu("stat -c %s '" + ROOTFS_TARBALL + "' 2>/dev/null");
+        try {
+            if (Long.parseLong(size.trim()) > 2000000L) {
+                appendLog("OK: 已有 rootfs 包，跳过释放");
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (writeAsset("rootfs.tar.gz", ROOTFS_TARBALL)) {
+            appendLog("OK: 已释放内置 rootfs 包");
+            return true;
+        }
+        appendLog("WARN: 内置 rootfs 释放失败，改为联网下载");
+
+        File tmp = new File(getCacheDir(), "alpine-rootfs.tar.gz");
+        for (String url : ROOTFS_URLS) {
+            appendLog("下载 rootfs：" + url.replaceFirst("^https://([^/]+)/.*$", "$1"));
+            if (!downloadTo(url, tmp)) {
+                continue;
+            }
+            String cmd = "cp '" + tmp.getAbsolutePath() + "' '" + ROOTFS_TARBALL
+                    + "' && chmod 644 '" + ROOTFS_TARBALL + "' && echo COPIED";
+            if (runSu(cmd).contains("COPIED")) {
+                appendLog("OK: rootfs 包已就位（" + tmp.length() + " 字节）");
+                return true;
+            }
+            appendLog("FAIL: 无法把包拷到 " + ROOTFS_TARBALL);
+            return false;
+        }
+        appendLog("FAIL: rootfs 下载失败（三个源都不通）");
+        return false;
+    }
+
+    /** 直连下载（跟随跳转），带进度。 */
+    boolean downloadTo(String url, File dest) {
+        InputStream in = null;
+        FileOutputStream out = null;
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setInstanceFollowRedirects(true);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(120000);
+            c.setRequestProperty("User-Agent", "DSH-Installer/2.0");
+            int code = c.getResponseCode();
+            if (code != 200) {
+                appendLog("  源返回 HTTP " + code);
+                return false;
+            }
+            long total = c.getContentLength();
+            in = c.getInputStream();
+            out = new FileOutputStream(dest);
+            byte[] buf = new byte[65536];
+            long got = 0L;
+            int n;
+            int step = -1;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                got += n;
+                if (total > 0) {
+                    int pct = (int) (got * 100L / total);
+                    if (pct / 20 != step) {
+                        step = pct / 20;
+                        appendLog("  已下载 " + pct + "%");
+                    }
+                }
+            }
+            out.flush();
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+            return dest.length() > 2000000L;
+        } catch (Exception e) {
+            appendLog("  失败：" + e);
+            return false;
+        } finally {
+            try {
+                if (out != null) out.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (in != null) in.close();
+            } catch (Exception ignored) {
+            }
+            if (c != null) c.disconnect();
         }
     }
 

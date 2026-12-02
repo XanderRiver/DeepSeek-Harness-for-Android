@@ -54,7 +54,7 @@
   rootfs/                  Alpine 3.21 minirootfs（aarch64）
   home/                    bind 到 chroot 的 /root（DSH_HOME、启动脚本、控制服务）
   bin/                     boot.sh / stop.sh / start-control.sh
-/data/dsh-workspace/       bind 到 chroot 的 /workspace（工作区）
+/data/dsh-workspace/       bind 到 chroot 的 /data/dsh-workspace（工作区，/workspace 是软链）
 /data/adb/service.d/50-dsh.sh   开机自启（sleep 25 后拉起控制服务与 web）
 ```
 

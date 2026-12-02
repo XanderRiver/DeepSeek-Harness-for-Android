@@ -61,6 +61,38 @@ class PanelClick implements View.OnClickListener {
     }
 }
 
+class RepairClick implements View.OnClickListener {
+    private final InstallerActivity act;
+
+    RepairClick(InstallerActivity a) {
+        act = a;
+    }
+
+    public void onClick(View v) {
+        if (act.isBusy() || act.suPath == null) {
+            return;
+        }
+        act.mode = InstallerActivity.MODE_INSTALL;
+        Confirms.first(act, true);
+    }
+}
+
+class RepairVisibilityPost implements Runnable {
+    private final InstallerActivity act;
+    private final boolean show;
+
+    RepairVisibilityPost(InstallerActivity a, boolean s) {
+        act = a;
+        show = s;
+    }
+
+    public void run() {
+        if (act.repairView != null) {
+            act.repairView.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
+    }
+}
+
 final class Confirms {
 
     static void first(final InstallerActivity act, final boolean install) {
@@ -81,7 +113,7 @@ final class Confirms {
         AlertDialog.Builder b = new AlertDialog.Builder(act);
         b.setTitle("最后确认");
         b.setMessage(install
-                ? "即将以 root 身份写入 Termux 系统目录、修改权限并启动后台服务。\n\n确认执行？"
+                ? "即将以 root 身份写入应用私有目录、设置权限并启动后台服务。\n\n确认执行？"
                 : "即将以 root 身份删除 DSH 全部文件并移除开机自启。\n\n确认执行？");
         b.setPositiveButton("确认执行", new ConfirmSecond(act, install));
         b.setNegativeButton("取消", new CancelClick());
@@ -191,7 +223,7 @@ class DetectTask extends Thread {
 
         if (found == null) {
             act.suPath = null;
-            act.setStatus("未获得 root 权限\n\n请在 KernelSU 中给「DSH 安装器」授予 root 权限，\n授权后从最近任务划掉本应用再重新打开\n（点此打开 KernelSU）",
+            act.setStatus("未获得 root 权限\n\n请在 KernelSU 中给「DSH」授予 root 权限，\n授权后从最近任务划掉本应用再重新打开\n（点此打开 KernelSU）",
                     Colors.RED);
             act.setButton("无 root 权限", false, InstallerActivity.MODE_FAILED);
             return;
@@ -241,10 +273,12 @@ class DetectTask extends Thread {
             act.setStatus("DSH 已安装" + (v.isEmpty() ? "" : "  ·  v" + v)
                     + "\n\nroot 权限正常，可以卸载", Colors.GREEN);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
+            act.showRepair(true);
         } else {
             act.installed = false;
             act.setStatus("DSH 未安装\n\nroot 权限正常，可以开始安装\n（无需 Termux，安装器会自带运行环境）", Colors.NORMAL);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
+            act.showRepair(false);
         }
     }
 }
@@ -260,15 +294,22 @@ class InstallTask extends Thread {
         if (!act.writeAsset("dsh-install.sh", InstallerActivity.INSTALL_SH)) {
             act.setStatus("无法释放安装脚本\n\n检查 root 是否已授权本应用", Colors.RED);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
+            act.showRepair(false);
             act.showLog(true);
             return;
         }
-        int code = ScriptRunner.run(act, "sh " + InstallerActivity.INSTALL_SH);
+        if (!act.prepareRootfs()) {
+            act.setStatus("Alpine 系统包不可用\n\n检查网络后点「重新安装」再试", Colors.RED);
+            act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
+            return;
+        }
+        int code = ScriptRunner.run(act, "sh " + InstallerActivity.INSTALL_SH, InstallerActivity.LOG_INSTALL);
 
         boolean present = act.runSu("test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT").contains("DSH_PRESENT");
         if (code == 0 && present) {
             act.setStatus("安装完成\n\nDSH 已就绪，可返回桌面使用「DSH」", Colors.GREEN);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
+            act.showRepair(true);
         } else {
             act.setStatus("安装未完成（退出码 " + code + "）\n\n请查看下方日志定位原因", Colors.RED);
             act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
@@ -287,14 +328,16 @@ class UninstallTask extends Thread {
         if (!act.writeAsset("dsh-uninstall.sh", InstallerActivity.UNINSTALL_SH)) {
             act.setStatus("无法释放卸载脚本\n\n检查 root 是否已授权本应用", Colors.RED);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
+            act.showRepair(true);
             return;
         }
-        int code = ScriptRunner.run(act, "sh " + InstallerActivity.UNINSTALL_SH);
+        int code = ScriptRunner.run(act, "sh " + InstallerActivity.UNINSTALL_SH, InstallerActivity.LOG_UNINSTALL);
 
         boolean present = act.runSu("test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT").contains("DSH_PRESENT");
         if (!present) {
             act.setStatus("卸载完成\n\nDSH 已从设备移除", Colors.GREEN);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
+            act.showRepair(false);
         } else {
             act.setStatus("卸载未完成（退出码 " + code + "）\n\n请查看下方日志定位原因", Colors.RED);
             act.setButton("重新卸载", true, InstallerActivity.MODE_UNINSTALL);
@@ -400,41 +443,75 @@ final class LogClearPost implements Runnable {
 
 final class ScriptRunner {
 
-    static int run(final InstallerActivity act, String command) {
-        Process p;
+    /**
+     * 后台跑脚本，再轮询日志文件。
+     *
+     * 这么绕是为了两件事：
+     * 1. setsid 让脚本脱离 App 的 su 会话——界面被回收、App 被系统杀掉时安装不会跟着断；
+     * 2. 输出进文件而不是管道，卡住之后还能从 /data/local/tmp 捡回现场。
+     */
+    static int run(final InstallerActivity act, String command, String logPath) {
+        String launch = "rm -f '" + logPath + "'; "
+                + "nohup setsid " + command + " > '" + logPath + "' 2>&1 < /dev/null & echo STARTED";
         try {
-            p = Runtime.getRuntime().exec(act.suArgv(command));
+            Process p = Runtime.getRuntime().exec(act.suArgv(launch));
+            p.getOutputStream().close();
+            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+            String first = r.readLine();
+            while (r.readLine() != null) {
+                // 丢掉多余输出
+            }
+            r.close();
+            p.waitFor();
+            if (first == null || !first.contains("STARTED")) {
+                act.appendLog("无法在后台启动脚本（root 授权是否仍然有效？）");
+                return -1;
+            }
         } catch (Exception e) {
             act.appendLog("启动进程失败: " + e.getMessage());
             return -1;
         }
 
-        try {
-            p.getOutputStream().close();
-        } catch (Exception ignored) {
-        }
-
-        Thread drain = new Thread(new ErrDrain(act, p.getErrorStream()));
-        drain.start();
-
-        try {
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
-            String line;
-            while ((line = r.readLine()) != null) {
+        long deadline = System.currentTimeMillis() + 30L * 60 * 1000;
+        int shown = 0;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(1200);
+            } catch (InterruptedException e) {
+                return -1;
+            }
+            String body = act.runSu("cat '" + logPath + "' 2>/dev/null");
+            if (body.isEmpty()) {
+                continue;
+            }
+            boolean complete = body.endsWith("\n");
+            String[] lines = body.split("\n", -1);
+            int limit = complete ? lines.length : lines.length - 1;
+            for (int i = shown; i < limit; i++) {
+                String line = lines[i];
+                if (line.isEmpty()) {
+                    continue;
+                }
+                if (line.contains("__DSH_DONE__")) {
+                    act.appendLog(line);
+                    return parseCode(line);
+                }
                 act.appendLog(line);
                 act.noteStep(line);
             }
-            r.close();
-            int code = p.waitFor();
-            drain.join(3000);
-            return code;
+            shown = limit;
+        }
+        act.appendLog("超时：30 分钟内没有完成，日志停在 " + logPath);
+        return -1;
+    }
+
+    private static int parseCode(String line) {
+        int i = line.indexOf("__DSH_DONE__");
+        String tail = line.substring(i + "__DSH_DONE__".length()).trim();
+        try {
+            return Integer.parseInt(tail);
         } catch (Exception e) {
-            act.appendLog("读取输出失败: " + e.getMessage());
-            try {
-                p.destroy();
-            } catch (Exception ignored) {
-            }
-            return -1;
+            return 0;
         }
     }
 }
