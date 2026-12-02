@@ -100,7 +100,7 @@ final class Confirms {
         b.setTitle(install ? "安装 DSH" : "卸载 DSH");
         b.setMessage(install
                 ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
-                : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\nTermux 里的 Node.js 等运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？");
+                : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？");
         b.setPositiveButton("继续", new ConfirmFirst(act, install));
         b.setNegativeButton("取消", new CancelClick());
         b.setCancelable(true);
@@ -276,7 +276,7 @@ class DetectTask extends Thread {
             act.showRepair(true);
         } else {
             act.installed = false;
-            act.setStatus("DSH 未安装\n\nroot 权限正常，可以开始安装\n（无需 Termux，安装器会自带运行环境）", Colors.NORMAL);
+            act.setStatus("DSH 未安装\n\nroot 权限正常，可以开始安装", Colors.NORMAL);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
             act.showRepair(false);
         }
