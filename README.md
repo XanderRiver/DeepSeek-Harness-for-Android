@@ -19,7 +19,7 @@
 
 - Android 8.0+（minSdk 26），arm64-v8a
 - **已 root**：KernelSU / Magisk / APatch 任一
-- 已安装 [Termux](https://f-droid.org/packages/com.termux/)（F-Droid 版，且**打开过一次**完成初始化）
+- 已安装 [Termux](https://f-droid.org/packages/com.termux/)（且**打开过一次**完成初始化）
 - 能访问 npm registry
 
 > 注意：DSH 的模型请求走本机网络。实测 Termux 用户 uid 在 root 调起的进程里无法建 socket（netd BPF 拦截），所以 DSH 本体由 root 身份运行，App 通过本地回环端口驱动它。
