@@ -163,19 +163,15 @@ function Build-Apk {
 if (-not (Test-Path $out)) { New-Item -ItemType Directory -Path $out -Force | Out-Null }
 Remove-Item "$out\*.apk" -Force -ErrorAction SilentlyContinue
 
-$launcherSrc = @(
+$src = @(
+    "$apkDir\src\com\dsh\launcher\InstallerActivity.java",
+    "$apkDir\src\com\dsh\launcher\Tasks2.java",
     "$apkDir\src\com\dsh\launcher\MainActivity.java",
     "$apkDir\src\com\dsh\launcher\Tasks.java",
     "$apkDir\src\com\dsh\launcher\WebActivity.java"
 )
 
-$installerSrc = @(
-    "$apkDir\src\com\dsh\installer\InstallerActivity.java",
-    "$apkDir\src\com\dsh\installer\Tasks2.java"
-)
-
-Build-Apk -Name "dsh-launcher" -Manifest "$apkDir\AndroidManifest.xml" -Sources $launcherSrc -AssetsDir $null -Artifact "DSH-Launcher-1.0.apk"
-Build-Apk -Name "dsh-installer" -Manifest "$apkDir\installer-manifest.xml" -Sources $installerSrc -AssetsDir "$root\installer\assets" -Artifact "DSH-Installer-1.0.apk"
+Build-Apk -Name "dsh-android" -Manifest "$apkDir\AndroidManifest.xml" -Sources $src -AssetsDir "$root\installer\assets" -Artifact "DSH-2.0.apk"
 
 Write-Host ""
 Write-Host "=== 产物 ===" -ForegroundColor Yellow

@@ -1,4 +1,4 @@
-package com.dsh.installer;
+package com.dsh.launcher;
 
 import android.app.AlertDialog;
 import android.content.DialogInterface;
@@ -212,31 +212,38 @@ class DetectTask extends Thread {
         }
         act.suMaster = master;
 
-        String res = act.runSu("echo NS_OK; ls -d /data/data/com.termux 2>&1; test -f "
-                + InstallerActivity.DSH_JS + " && echo DSH_PRESENT || echo DSH_MISSING");
+        String res = act.runSu("echo NS_OK; "
+                + "{ command -v chroot >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/busybox ] || [ -x /system/xbin/busybox ]; } "
+                + "&& echo CHROOT_OK || echo CHROOT_MISSING; "
+                + "test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT || echo DSH_MISSING");
         act.appendLog("probe: " + res.trim().replace("\n", " | "));
+
+        if (res.contains("CHROOT_MISSING")) {
+            act.installed = false;
+            act.setStatus("系统缺少 chroot\n\n无法创建运行环境，请检查 root 权限是否完整", Colors.RED);
+            act.setButton("重新检测", true, InstallerActivity.MODE_INSTALL);
+            return;
+        }
 
         if (res.contains("DSH_PRESENT")) {
             act.installed = true;
-            String ver = act.runSu(InstallerActivity.TERMUX_PREFIX
-                    + "/bin/node -e \"try{console.log(require('" + InstallerActivity.TERMUX_PREFIX
-                    + "/lib/node_modules/@deepseek-ai/dsh/package.json').version)}catch(e){console.log('?')}\"");
-            String v = ver.trim();
-            if (v.length() > 40) {
-                v = "?";
+            if (!act.panelMode) {
+                act.openPanel();
+                return;
             }
-            act.setStatus("DSH 已安装" + (v.isEmpty() || v.equals("?") ? "" : "  ·  v" + v)
+            String raw = act.runSu("cat " + InstallerActivity.DSH_PKG + " 2>/dev/null");
+            String v = "";
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(raw);
+            if (m.find()) {
+                v = m.group(1);
+            }
+            act.setStatus("DSH 已安装" + (v.isEmpty() ? "" : "  ·  v" + v)
                     + "\n\nroot 权限正常，可以卸载", Colors.GREEN);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
         } else {
             act.installed = false;
-            String t = act.runSu("[ -x " + InstallerActivity.TERMUX_PREFIX + "/bin/bash ] && echo TERMUX_OK || echo TERMUX_MISSING");
-            if (!t.contains("TERMUX_OK")) {
-                act.setStatus("未检测到 Termux\n\n请先安装 Termux 并打开一次，完成初始化后返回本页", Colors.AMBER);
-                act.setButton("重新检测", true, InstallerActivity.MODE_INSTALL);
-                return;
-            }
-            act.setStatus("DSH 未安装\n\nroot 权限正常，可以开始安装", Colors.NORMAL);
+            act.setStatus("DSH 未安装\n\nroot 权限正常，可以开始安装\n（无需 Termux，安装器会自带运行环境）", Colors.NORMAL);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
         }
     }

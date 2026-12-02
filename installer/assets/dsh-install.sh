@@ -1,29 +1,19 @@
 #!/system/bin/sh
-# DSH Android 安装器 —— 由安装器 APK 以 root 身份执行
-# 幂等：重复运行会覆盖配置，不会破坏已装组件
+# dsh-skip-sensitive: chroot 内部路径（/root /usr/bin 等），非本机文件系统路径
+# DSH Android 安装器 v2 —— Alpine chroot，不依赖 Termux
+# 由安装器 APK 以 root 身份执行；幂等，可重复运行
 
-T=/data/data/com.termux/files/usr
-TU=/data/data/com.termux/files
-export PREFIX=$T
-export HOME=$TU/home
-export PATH=$T/bin:/system/bin:/system/xbin
-export LD_LIBRARY_PATH=$T/lib
-export TMPDIR=$T/tmp
-export DSH_HOME=$HOME/.dsh
-export DSH_PERMISSION_MODE=danger-full-access
-export LANG=en_US.UTF-8
-export TERM=xterm-256color
-export DEBIAN_FRONTEND=noninteractive
-export CI=1
-export npm_config_yes=true
-export npm_config_fund=false
-export npm_config_audit=false
-
-IDX=/data/local/tmp/Packages.new
-DEBS=/data/local/tmp/debs
-BASE=https://packages-cf.termux.dev/apt/termux-main
-RUN=$HOME/.dsh-run
+DH=/data/local/dsh
+ROOTFS=$DH/rootfs
+DHOME=$DH/home
+BIN=$DH/bin
+RUN=$DHOME/.dsh-run
 WS=/data/dsh-workspace
+TMP=/data/local/tmp
+
+ALPINE_VER=3.21
+ALPINE_REL=3.21.3
+TARBALL=alpine-minirootfs-$ALPINE_REL-aarch64.tar.gz
 
 step() { echo "STEP: $*"; }
 ok()   { echo "OK: $*"; }
@@ -32,190 +22,370 @@ die()  { echo "FAIL: $*"; exit 1; }
 
 step "检查运行环境"
 [ "$(id -u)" = "0" ] || die "必须以 root 运行"
-[ -d "$TU" ] || die "未找到 Termux（$TU）"
-[ -x "$T/bin/bash" ] || die "Termux 未完成初始化，请先打开一次 Termux"
-TUID=$(stat -c %u "$TU" 2>/dev/null)
-TGID=$(stat -c %g "$TU" 2>/dev/null)
-[ -n "$TUID" ] || die "无法读取 Termux uid"
-ok "Termux uid=$TUID gid=$TGID"
+ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
+case "$ABI" in
+    arm64*) ok "架构 $ABI" ;;
+    *) die "只支持 arm64 设备（当前 $ABI）" ;;
+esac
+
+CHROOT=""
+if command -v chroot >/dev/null 2>&1; then
+    CHROOT="chroot"
+elif [ -x /data/adb/ksu/bin/busybox ]; then
+    CHROOT="/data/adb/ksu/bin/busybox chroot"
+elif [ -x /system/xbin/busybox ]; then
+    CHROOT="/system/xbin/busybox chroot"
+fi
+[ -n "$CHROOT" ] || die "系统缺少 chroot 命令"
+ok "chroot 可用（$CHROOT）"
 
 step "准备目录"
-mkdir -p "$DEBS" "$RUN" "$WS" "$DSH_HOME/profiles/web" "$T/tmp"
-chmod 755 "$RUN"
+mkdir -p "$DH" "$DHOME" "$BIN" "$RUN" "$WS" "$ROOTFS"
+chmod 755 "$DH" "$DHOME" "$BIN" "$RUN" "$WS"
+chmod 755 /data/local 2>/dev/null
 
-step "下载 Termux 软件源索引"
-if [ ! -s "$IDX" ] || [ "$(wc -c < "$IDX")" -lt 100000 ]; then
-    rm -f "$IDX"
-    curl -4 -sL --retry 3 --connect-timeout 20 -o "$IDX" \
-        "$BASE/dists/stable/main/binary-aarch64/Packages" || die "索引下载失败，检查网络"
-fi
-[ -s "$IDX" ] || die "索引为空"
-ok "索引 $(wc -c < "$IDX") 字节"
+# ---------- 挂载 ----------
+mount_all() {
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/tmp"
 
-pkg_file() {
-    awk -v p="$1" '
-        /^Package: / { cur = $2 }
-        cur == p && /^Filename: / { print $2; exit }
-    ' "$IDX"
+    if ! mountpoint -q "$ROOTFS/proc" 2>/dev/null; then
+        mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null
+    fi
+    if ! mountpoint -q "$ROOTFS/dev" 2>/dev/null; then
+        mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+    fi
+    if ! mountpoint -q "$ROOTFS/sys" 2>/dev/null; then
+        mount --bind /sys "$ROOTFS/sys" 2>/dev/null
+    fi
+    if ! mountpoint -q "$ROOTFS/root" 2>/dev/null; then
+        mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
+    fi
+    if ! mountpoint -q "$ROOTFS/workspace" 2>/dev/null; then
+        mount --bind "$WS" "$ROOTFS/workspace" 2>/dev/null
+    fi
+    chmod 1777 "$ROOTFS/tmp" 2>/dev/null
+
+    if [ -d "$ROOTFS/proc/1" ]; then
+        ok "挂载就绪"
+    else
+        warn "proc 挂载失败（SELinux 可能拦截），继续尝试安装"
+    fi
 }
 
-pkg_ver() {
-    awk -v p="$1" '
-        /^Package: / { cur = $2 }
-        cur == p && /^Version: / { print $2; exit }
-    ' "$IDX"
+# ---------- DNS ----------
+write_resolv() {
+    mkdir -p "$ROOTFS/etc"
+    DNS=""
+    D1=$(getprop net.dns1 2>/dev/null)
+    D2=$(getprop net.dns2 2>/dev/null)
+    [ -n "$D1" ] && case "$D1" in *.*.*.*) DNS="$DNS $D1" ;; esac
+    [ -n "$D2" ] && case "$D2" in *.*.*.*) DNS="$DNS $D2" ;; esac
+    if [ -z "$DNS" ]; then
+        DNS=$(dumpsys connectivity 2>/dev/null | grep -o 'DnsAddresses: \[[^]]*' | head -1 \
+              | grep -o '[0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}' | head -3)
+    fi
+    [ -z "$DNS" ] && DNS="223.5.5.5 119.29.29.29"
+    : > "$ROOTFS/etc/resolv.conf"
+    for d in $DNS; do
+        echo "nameserver $d" >> "$ROOTFS/etc/resolv.conf"
+    done
+    ok "DNS:$DNS"
 }
 
-inst_ver() {
-    dpkg-query -W -f='${Version}' "$1" 2>/dev/null
-}
-
-# install_pkg <name> [force]
-# 已装且索引版本不更高 -> 跳过；索引版本更新 -> 升级；force -> 强制重装
-install_pkg() {
-    name=$1
-    force=$2
-    cur=$(inst_ver "$name")
-    avail=$(pkg_ver "$name")
-    if [ -n "$cur" ] && [ -z "$force" ]; then
-        if [ -z "$avail" ] || ! dpkg --compare-versions "$avail" gt "$cur" 2>/dev/null; then
-            echo "  - $name 已安装 ($cur)"
-            return 0
+# ---------- rootfs ----------
+step "安装 Alpine rootfs"
+if [ -x "$ROOTFS/bin/sh" ] && [ -f "$ROOTFS/etc/alpine-release" ]; then
+    ok "rootfs 已存在（$(cat "$ROOTFS/etc/alpine-release" 2>/dev/null)），跳过下载"
+else
+    M1="https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+    M2="https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+    M3="https://mirrors.aliyun.com/alpine/v$ALPINE_VER/releases/aarch64/$TARBALL"
+    rm -f "$TMP/$TARBALL"
+    GOT=""
+    for u in "$M1" "$M2" "$M3"; do
+        echo "  - 尝试 $(echo "$u" | cut -d/ -f3)"
+        if curl -4 -sL --retry 2 --connect-timeout 20 --max-time 600 -o "$TMP/$TARBALL" "$u"; then
+            if [ -s "$TMP/$TARBALL" ] && [ "$(wc -c < "$TMP/$TARBALL")" -gt 2000000 ]; then
+                GOT="$u"
+                break
+            fi
         fi
-        echo "  - 升级 $name  $cur -> $avail"
-    elif [ -n "$force" ] && [ -n "$cur" ]; then
-        echo "  - 强制重装 $name ($cur)"
-    fi
-    rel=$(pkg_file "$name")
-    if [ -z "$rel" ]; then
-        warn "$name 不在索引中，跳过"
-        return 1
-    fi
-    deb="$DEBS/$(basename "$rel")"
-    if [ ! -s "$deb" ]; then
-        echo "  - 下载 $name"
-        curl -4 -sL --retry 3 --connect-timeout 20 -o "$deb" "$BASE/$rel" || { warn "$name 下载失败"; return 1; }
-    fi
-    if [ "$(wc -c < "$deb")" -lt 2000 ]; then
-        warn "$name 包体异常（$(wc -c < "$deb") 字节），跳过"
-        rm -f "$deb"
-        return 1
-    fi
-    echo "  - 写入 $name"
-    DEBIAN_FRONTEND=noninteractive dpkg -i --force-confnew --force-confdef "$deb" </dev/null >/dev/null 2>&1
-    if dpkg -s "$name" 2>/dev/null | grep -q "install ok installed"; then
-        return 0
-    fi
-    echo "  - 重试配置 $name"
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null >/dev/null 2>&1
-    if dpkg -s "$name" 2>/dev/null | grep -q "install ok installed"; then
-        return 0
-    fi
-    warn "$name 安装未完成"
-    return 1
-}
+    done
+    [ -n "$GOT" ] || die "rootfs 下载失败，检查网络"
+    ok "已下载 $(wc -c < "$TMP/$TARBALL") 字节"
 
-step "安装基础依赖"
-for p in libc++ libsqlite libicu c-ares libexpat libandroid-support zlib openssl; do
-    install_pkg "$p"
-done
-
-step "安装 Node.js"
-install_pkg nodejs-lts || die "nodejs-lts 安装失败"
-node_out=$("$T/bin/node" -v 2>&1)
-if [ $? -ne 0 ]; then
-    warn "node 启动失败：$(printf "%s" "$node_out" | head -3 | tr "\n" " ")"
-    echo "  - 依赖库版本落后，强制升级 libc++ / libandroid-support / libicu"
-    install_pkg libc++ force
-    install_pkg libandroid-support force
-    install_pkg libicu force
-    install_pkg libc++ force
-    node_out=$("$T/bin/node" -v 2>&1)
-    [ $? -eq 0 ] || die "node 无法运行：$(printf "%s" "$node_out" | head -3 | tr "\n" " ")"
+    rm -rf "$ROOTFS"
+    mkdir -p "$ROOTFS"
+    gzip -dc "$TMP/$TARBALL" | tar xf - -C "$ROOTFS" 2>/dev/null
+    [ -x "$ROOTFS/bin/sh" ] || die "rootfs 解包失败"
+    rm -f "$TMP/$TARBALL"
+    ok "rootfs 就位"
 fi
-ok "node $node_out"
 
-step "安装 npm"
-install_pkg npm || warn "npm 未装成功"
-"$T/bin/npm" -v >/dev/null 2>&1 || die "npm 无法运行"
-ok "npm $("$T/bin/npm" -v)"
+mount_all
+write_resolv
 
-step "安装命令行工具"
-for p in git ripgrep fd; do
-    install_pkg "$p"
-done
+step "配置软件源"
+cat > "$ROOTFS/etc/apk/repositories" <<REPOEOF
+https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/main
+https://mirrors.tuna.tsinghua.edu.cn/alpine/v$ALPINE_VER/community
+REPOEOF
+if ! $CHROOT "$ROOTFS" /sbin/apk update >/dev/null 2>&1; then
+    warn "镜像源更新失败，回退官方源"
+    cat > "$ROOTFS/etc/apk/repositories" <<REPOEOF
+https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/main
+https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_VER/community
+REPOEOF
+fi
+ok "软件源已配置"
+
+step "安装 Node.js 与基础工具"
+if $CHROOT "$ROOTFS" /usr/bin/node -v >/dev/null 2>&1; then
+    ok "node 已安装（$($CHROOT "$ROOTFS" /usr/bin/node -v 2>/dev/null)）"
+else
+    echo "  - apk add nodejs npm git ripgrep（约 30 MB）"
+    $CHROOT "$ROOTFS" /sbin/apk add --no-cache nodejs npm git ripgrep >/dev/null 2>&1
+fi
+$CHROOT "$ROOTFS" /usr/bin/node -v >/dev/null 2>&1 || {
+    warn "node 启动失败，重试一次"
+    $CHROOT "$ROOTFS" /sbin/apk add --no-cache --force-broken-world nodejs >/dev/null 2>&1
+}
+NODE_V=$($CHROOT "$ROOTFS" /usr/bin/node -v 2>&1)
+[ -n "$NODE_V" ] || die "node 无法运行：$NODE_V"
+ok "node $NODE_V"
+
+NPM_V=$($CHROOT "$ROOTFS" /usr/bin/npm -v 2>&1)
+[ -n "$NPM_V" ] || die "npm 无法运行"
+ok "npm $NPM_V"
 
 step "安装 DSH"
-NM="$T/lib/node_modules"
-DJS="$NM/@deepseek-ai/dsh/lib/bin.js"
-if [ -f "$DJS" ] && head -3 "$DJS" 2>/dev/null | grep -q "T=/data/data/com.termux"; then
-    warn "检测到 bin.js 被包装覆盖，清理后重装 DSH"
-    rm -rf "$NM/@deepseek-ai"
-    rm -f "$T/bin/dsh"
-fi
-if [ -f "$DJS" ]; then
-    ok "DSH 已存在，跳过 npm 安装"
+DSH_BIN=/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+if $CHROOT "$ROOTFS" /bin/sh -c "test -f $DSH_BIN"; then
+    ok "DSH 已存在"
 else
-    cd /data/local/tmp || die "无法进入 /data/local/tmp"
     echo "  - npm install（可能耗时数分钟）"
-    "$T/bin/npm" i -g --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh </dev/null 2>&1 | tail -5
-    [ -f "$DJS" ] || die "DSH 安装失败"
+    $CHROOT "$ROOTFS" /bin/sh -c \
+        "cd /root && HOME=/root npm i -g --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh 2>&1 | tail -3"
+    $CHROOT "$ROOTFS" /bin/sh -c "test -f $DSH_BIN" || die "DSH 安装失败"
 fi
 ok "DSH 已就位"
 
-step "修补 node-addon-require-builtin（android-arm64 无原生绑定）"
-RB=$(find "$NM" -path '*node-addon-require-builtin/lib/index.js' 2>/dev/null | head -1)
-if [ -n "$RB" ]; then
-    [ -f "$RB.orig" ] || cp "$RB" "$RB.orig"
-    cat > "$RB" <<'JSEOF'
-'use strict';
-const { builtinModules } = require('module');
-function requireBuiltin(moduleId) { return require(moduleId); }
-function isAllowedInternalId(id) {
-  return typeof id === 'string' && (id.startsWith('internal/') || builtinModules.includes(id));
-}
-function getBindingInfo() {
-  return { backend: 'js-require', abi: 'napi', platform: process.platform + '-' + process.arch, source: 'dsh-android-patch' };
-}
-module.exports = { requireBuiltin, isAllowedInternalId, getBindingInfo };
-JSEOF
-    ok "已修补 $RB"
-else
-    warn "未找到 node-addon-require-builtin"
-fi
-
-step "修补 flock（android 平台不支持）"
-FL=$(find "$NM" -path '*node-addon-system/lib/flock.js' 2>/dev/null | head -1)
-if [ -n "$FL" ]; then
-    [ -f "$FL.orig" ] || cp "$FL" "$FL.orig"
-    cat > "$FL" <<'FLEOF'
-export async function tryLockExclusive(fd) { return; }
-FLEOF
-    ok "已修补 $FL"
-else
-    warn "未找到 flock.js"
-fi
-
-step "写入 dsh 启动包装"
-rm -f "$T/bin/dsh"
-cat > "$T/bin/dsh" <<'DSHEOF'
+step "写入服务脚本"
+# 宿主机侧：挂载 + 进入 chroot 执行
+cat > "$BIN/boot.sh" <<'HOSTBOOT'
 #!/system/bin/sh
-T=/data/data/com.termux/files/usr
-export PREFIX=$T
-export PATH=$T/bin:/system/bin
-export LD_LIBRARY_PATH=$T/lib
-[ -n "$TMPDIR" ] || export TMPDIR=$T/tmp
-exec "$T/bin/node" --expose-internals "$T/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"
-DSHEOF
-chmod 755 "$T/bin/dsh"
+DH=/data/local/dsh
+ROOTFS=$DH/rootfs
+DHOME=$DH/home
+WS=/data/dsh-workspace
 
-step "生成 profile 骨架"
-cd "$WS" || die "无法进入工作区"
-DSH_PERMISSION_MODE=danger-full-access "$T/bin/dsh" --profile web --dump-config </dev/null >/dev/null 2>&1
-ok "profile 已生成"
+CHROOT=""
+if command -v chroot >/dev/null 2>&1; then CHROOT="chroot"
+elif [ -x /data/adb/ksu/bin/busybox ]; then CHROOT="/data/adb/ksu/bin/busybox chroot"
+elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
+fi
+[ -n "$CHROOT" ] || { echo "no chroot"; exit 1; }
 
-step "写入完整权限 patch"
-cat > "$DSH_HOME/profiles/web/cordis.patch.yml" <<'PATCHEOF'
+mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace"
+mountpoint -q "$ROOTFS/proc" 2>/dev/null || { mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null; }
+mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+mountpoint -q "$ROOTFS/sys"  2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null
+mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
+mountpoint -q "$ROOTFS/workspace" 2>/dev/null || mount --bind "$WS" "$ROOTFS/workspace" 2>/dev/null
+
+DNS=""
+D1=$(getprop net.dns1 2>/dev/null); D2=$(getprop net.dns2 2>/dev/null)
+[ -n "$D1" ] && case "$D1" in *.*.*.*) DNS="$DNS $D1" ;; esac
+[ -n "$D2" ] && case "$D2" in *.*.*.*) DNS="$DNS $D2" ;; esac
+[ -z "$DNS" ] && DNS="223.5.5.5 119.29.29.29"
+: > "$ROOTFS/etc/resolv.conf"
+for d in $DNS; do echo "nameserver $d" >> "$ROOTFS/etc/resolv.conf"; done
+
+exec $CHROOT "$ROOTFS" /bin/sh /root/boot.sh "$@"
+HOSTBOOT
+
+cat > "$BIN/stop.sh" <<'HOSTSTOP'
+#!/system/bin/sh
+DH=/data/local/dsh
+ROOTFS=$DH/rootfs
+CHROOT=""
+if command -v chroot >/dev/null 2>&1; then CHROOT="chroot"
+elif [ -x /data/adb/ksu/bin/busybox ]; then CHROOT="/data/adb/ksu/bin/busybox chroot"
+elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
+fi
+[ -n "$CHROOT" ] || exit 1
+$CHROOT "$ROOTFS" /bin/sh /root/stop.sh
+HOSTSTOP
+
+cat > "$BIN/start-control.sh" <<'HOSTCTL'
+#!/system/bin/sh
+DH=/data/local/dsh
+ROOTFS=$DH/rootfs
+DHOME=$DH/home
+RUN=$DHOME/.dsh-run
+CHROOT=""
+if command -v chroot >/dev/null 2>&1; then CHROOT="chroot"
+elif [ -x /data/adb/ksu/bin/busybox ]; then CHROOT="/data/adb/ksu/bin/busybox chroot"
+elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
+fi
+[ -n "$CHROOT" ] || exit 1
+
+mkdir -p "$RUN" "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/root"
+mountpoint -q "$ROOTFS/proc" 2>/dev/null || { mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null; }
+mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
+mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
+
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'control.js'; then
+        kill "${p#/proc/}" 2>/dev/null
+    fi
+done
+sleep 1
+
+setsid $CHROOT "$ROOTFS" /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
+echo $! > "$RUN/control.pid"
+chmod 666 "$RUN/control.log" "$RUN/control.pid" 2>/dev/null
+echo "CONTROL_STARTED"
+HOSTCTL
+
+chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh"
+
+# chroot 内：启动 / 停止
+cat > "$DHOME/boot.sh" <<'INBOOT'
+#!/bin/sh
+PORT=${1:-63615}
+HOST=${2:-127.0.0.1}
+RUN=/root/.dsh-run
+LOG=$RUN/web.log
+PIDF=$RUN/web.pid
+DJS=/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+
+mkdir -p "$RUN" /workspace
+
+if [ -f "$PIDF" ]; then
+    OLD=$(cat "$PIDF" 2>/dev/null)
+    [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
+fi
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js'; then
+        kill "${p#/proc/}" 2>/dev/null
+    fi
+done
+sleep 1
+
+: > "$LOG"
+cd /workspace || exit 1
+LAUNCH=setsid
+command -v setsid >/dev/null 2>&1 || LAUNCH=
+$LAUNCH /usr/bin/node "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
+echo $! > "$PIDF"
+chmod 666 "$LOG" "$PIDF" 2>/dev/null
+
+i=0
+while [ $i -lt 60 ]; do
+    if /usr/bin/node -e "const n=require('net');const s=n.connect($PORT,'$HOST');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+        echo "READY"
+        grep -o 'http://[^ ]*' "$LOG" | tail -1
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 1
+done
+echo "TIMEOUT"
+tail -25 "$LOG"
+exit 1
+INBOOT
+
+cat > "$DHOME/stop.sh" <<'INSTOP'
+#!/bin/sh
+PIDF=/root/.dsh-run/web.pid
+if [ -f "$PIDF" ]; then
+    OLD=$(cat "$PIDF" 2>/dev/null)
+    [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
+fi
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js'; then
+        kill "${p#/proc/}" 2>/dev/null
+    fi
+done
+rm -f "$PIDF"
+echo "STOPPED"
+INSTOP
+
+chmod 755 "$DHOME/boot.sh" "$DHOME/stop.sh"
+
+step "写入控制服务"
+cat > "$DHOME/control.js" <<'CTLEOF'
+const http = require('http');
+const { execFile } = require('child_process');
+const fs = require('fs');
+const net = require('net');
+
+const PORT = 63616;
+const WEB_PORT = 63615;
+const RUN = '/root/.dsh-run';
+const LOG = RUN + '/web.log';
+const BOOT = '/root/boot.sh';
+const STOP = '/root/stop.sh';
+
+function readUrl() {
+  try {
+    const txt = fs.readFileSync(LOG, 'utf8');
+    const m = txt.match(/http:\/\/[^\s"']+/g);
+    return m ? m[m.length - 1] : '';
+  } catch (e) { return ''; }
+}
+
+function run(script, args, cb) {
+  execFile('/bin/sh', [script].concat(args || []), { timeout: 180000 }, (err, stdout, stderr) => {
+    cb(err, (stdout || '') + (stderr || ''));
+  });
+}
+
+function portOpen(port, cb) {
+  const s = net.connect(port, '127.0.0.1');
+  let done = false;
+  const fin = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} cb(v); } };
+  s.setTimeout(1500);
+  s.on('connect', () => fin(true));
+  s.on('timeout', () => fin(false));
+  s.on('error', () => fin(false));
+}
+
+const server = http.createServer((req, res) => {
+  const path = (req.url || '').split('?')[0];
+  const send = (code, obj) => {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  };
+  if (path === '/ping') return send(200, { pong: true, pid: process.pid });
+  if (path === '/url') return send(200, { url: readUrl() });
+  if (path === '/status') {
+    return portOpen(WEB_PORT, (up) => send(200, { running: up, port: WEB_PORT, url: up ? readUrl() : '' }));
+  }
+  if (path === '/start') {
+    return run(BOOT, [], (err, out) => send(200, { ok: !err, output: out.slice(-4000), url: readUrl() }));
+  }
+  if (path === '/stop') {
+    return run(STOP, [], (err, out) => send(200, { ok: !err, output: out.slice(-2000) }));
+  }
+  send(404, { error: 'not found' });
+});
+
+server.listen(PORT, '127.0.0.1', () => console.log('control listening on ' + PORT));
+CTLEOF
+ok "控制服务已写入"
+
+step "生成 profile 与完整权限 patch"
+$CHROOT "$ROOTFS" /bin/sh -c \
+    "mkdir -p /root/.dsh/profiles/web && cd /workspace && HOME=/root DSH_HOME=/root/.dsh DSH_PERMISSION_MODE=danger-full-access /usr/bin/node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --dump-config </dev/null >/dev/null 2>&1"
+
+mkdir -p "$DHOME/.dsh/profiles/web"
+cat > "$DHOME/.dsh/profiles/web/cordis.patch.yml" <<'PATCHEOF'
 - id: sandbox-policy
   config:
     mode: danger-full-access
@@ -227,8 +397,8 @@ PATCHEOF
 ok "已硬编码 danger-full-access + approval never"
 
 step "预置工作区"
-mkdir -p "$DSH_HOME/storages"
-"$T/bin/node" -e '
+mkdir -p "$DHOME/.dsh/storages"
+$CHROOT "$ROOTFS" /usr/bin/node -e '
 const fs = require("fs"), crypto = require("crypto");
 const f = process.argv[1], p = process.argv[2];
 let j = { unit: { name: "workspace", version: 2 },
@@ -252,216 +422,31 @@ if (hit) {
   fs.writeFileSync(f, JSON.stringify(j, null, 2));
   console.log("SEEDED");
 }
-' "$DSH_HOME/storages/workspace.json" "$WS" </dev/null
-ok "工作区 $WS 已登记"
-
-step "写入控制服务"
-cat > /data/local/tmp/dsh-control.js <<'CTLEOF'
-const http = require('http');
-const { execFile } = require('child_process');
-const fs = require('fs');
-const os = require('os');
-
-const PORT = 63616;
-const HOME = '/data/data/com.termux/files/home';
-const LOG = HOME + '/.dsh-run/web.log';
-const BOOT = '/data/local/tmp/dsh-web-boot.sh';
-const STOP = '/data/local/tmp/dsh-web-stop.sh';
-
-function run(cmd, args, cb) {
-  execFile(cmd, args, { timeout: 120000 }, (err, stdout, stderr) => {
-    cb(err, (stdout || '') + (stderr || ''));
-  });
-}
-
-function readUrl() {
-  try {
-    const txt = fs.readFileSync(LOG, 'utf8');
-    const m = txt.match(/http:\/\/[^\s"']+/g);
-    return m ? m[m.length - 1] : '';
-  } catch (e) { return ''; }
-}
-
-const server = http.createServer((req, res) => {
-  const path = (req.url || '').split('?')[0];
-  const send = (code, obj) => {
-    const body = JSON.stringify(obj);
-    res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
-    res.end(body);
-  };
-  if (path === '/ping') return send(200, { pong: true, pid: process.pid });
-  if (path === '/url') return send(200, { url: readUrl() });
-  if (path === '/status') {
-    const net = require('net');
-    const s = net.connect(63615, '127.0.0.1');
-    s.setTimeout(1500);
-    s.on('connect', () => { s.end(); send(200, { running: true, port: 63615, url: readUrl() }); });
-    s.on('timeout', () => { s.destroy(); send(200, { running: false, port: 63615, url: '' }); });
-    s.on('error', () => send(200, { running: false, port: 63615, url: '' }));
-    return;
-  }
-  if (path === '/start') {
-    return run('/system/bin/sh', [BOOT], (err, out) => send(200, { ok: !err, output: out.slice(-4000), url: readUrl() }));
-  }
-  if (path === '/stop') {
-    return run('/system/bin/sh', [STOP], (err, out) => send(200, { ok: !err, output: out.slice(-2000) }));
-  }
-  send(404, { error: 'not found' });
-});
-
-server.listen(PORT, '127.0.0.1', () => console.log('control listening on ' + PORT));
-CTLEOF
-
-cat > /data/local/tmp/dsh-web-boot.sh <<'BOOTEOF'
-#!/system/bin/sh
-T=/data/data/com.termux/files/usr
-export PREFIX=$T
-export HOME=/data/data/com.termux/files/home
-export PATH=$T/bin:/system/bin
-export LD_LIBRARY_PATH=$T/lib
-export TMPDIR=$T/tmp
-export DSH_HOME=$HOME/.dsh
-export DSH_PERMISSION_MODE=danger-full-access
-export TERM=xterm-256color
-export LANG=en_US.UTF-8
-
-PORT=${1:-63615}
-HOST=${2:-127.0.0.1}
-RUN=$HOME/.dsh-run
-LOG=$RUN/web.log
-PIDF=$RUN/web.pid
-
-mkdir -p "$RUN" /data/dsh-workspace
-chown -R "$(stat -c %u /data/data/com.termux/files)":"$(stat -c %g /data/data/com.termux/files)" "$RUN" /data/dsh-workspace 2>/dev/null
-chmod 755 "$RUN"
-
-if [ -f "$PIDF" ]; then
-  OLD=$(cat "$PIDF" 2>/dev/null)
-  [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
-fi
-pkill -f 'dsh/lib/bin.js' 2>/dev/null
-sleep 1
-
-rm -f "$LOG"
-: > "$LOG"
-cd /data/dsh-workspace || exit 1
-
-setsid "$T/bin/node" --expose-internals \
-  "$T/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
-  --profile web --host "$HOST" --port "$PORT" --no-open \
-  >> "$LOG" 2>&1 < /dev/null &
-echo $! > "$PIDF"
-
-chmod 666 "$LOG" "$PIDF" 2>/dev/null
-
-i=0
-while [ $i -lt 60 ]; do
-  if "$T/bin/node" -e "const n=require('net');const s=n.connect($PORT,'$HOST');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
-    echo "READY"
-    grep -o 'http://[^ ]*' "$LOG" | tail -1
-    exit 0
-  fi
-  i=$((i+1))
-  sleep 1
-done
-echo "TIMEOUT"
-tail -25 "$LOG"
-exit 1
-BOOTEOF
-
-cat > /data/local/tmp/dsh-web-stop.sh <<'STOPEOF'
-#!/system/bin/sh
-T=/data/data/com.termux/files/usr
-export HOME=/data/data/com.termux/files/home
-PIDF=$HOME/.dsh-run/web.pid
-if [ -f "$PIDF" ]; then
-  OLD=$(cat "$PIDF" 2>/dev/null)
-  [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
-fi
-pkill -f 'dsh/lib/bin.js' 2>/dev/null
-rm -f "$PIDF"
-echo "STOPPED"
-STOPEOF
-
-cat > /data/local/tmp/start-control.sh <<'SCEOF'
-#!/system/bin/sh
-T=/data/data/com.termux/files/usr
-export PREFIX=$T
-export HOME=/data/data/com.termux/files/home
-export PATH=$T/bin:/system/bin
-export LD_LIBRARY_PATH=$T/lib
-export TMPDIR=$T/tmp
-RUN=$HOME/.dsh-run
-mkdir -p "$RUN"
-pkill -f 'dsh-control.js' 2>/dev/null
-sleep 1
-setsid "$T/bin/node" /data/local/tmp/dsh-control.js >> "$RUN/control.log" 2>&1 < /dev/null &
-echo $! > "$RUN/control.pid"
-chmod 666 "$RUN/control.log" "$RUN/control.pid" 2>/dev/null
-echo "CONTROL_STARTED"
-SCEOF
-
-chmod 755 /data/local/tmp/dsh-control.js /data/local/tmp/dsh-web-boot.sh \
-          /data/local/tmp/dsh-web-stop.sh /data/local/tmp/start-control.sh
-ok "控制服务脚本已写入"
-
-step "写入 Termux 侧命令"
-rm -f "$T/bin/dsh-start" "$T/bin/dsh-stop" "$T/bin/dsh-status"
-cat > "$T/bin/dsh-start" <<'L1EOF'
-#!/data/data/com.termux/files/usr/bin/bash
-PORT=${1:-63615}
-HOST=${2:-127.0.0.1}
-exec su -c "sh /data/local/tmp/dsh-web-boot.sh $PORT $HOST"
-L1EOF
-
-cat > "$T/bin/dsh-stop" <<'L2EOF'
-#!/data/data/com.termux/files/usr/bin/bash
-exec su -c "sh /data/local/tmp/dsh-web-stop.sh"
-L2EOF
-
-cat > "$T/bin/dsh-status" <<'L3EOF'
-#!/data/data/com.termux/files/usr/bin/bash
-T=/data/data/com.termux/files/usr
-PORT=${1:-63615}
-RUN=$HOME/.dsh-run
-if "$T/bin/node" -e "const n=require('net');const s=n.connect($PORT,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
-  echo "运行中（端口 $PORT 可连）"
-  URL=$(grep -o 'http://[^ ]*' "$RUN/web.log" 2>/dev/null | tail -1)
-  [ -n "$URL" ] && echo "$URL"
-else
-  echo "未运行（端口 $PORT 无响应）"
-  [ -f "$RUN/web.log" ] && { echo "--- 日志尾 ---"; tail -8 "$RUN/web.log"; }
-fi
-L3EOF
-
-chmod 755 "$T/bin/dsh-start" "$T/bin/dsh-stop" "$T/bin/dsh-status"
+' /root/.dsh/storages/workspace.json /workspace </dev/null
+ok "工作区 /workspace 已登记"
 
 step "写入开机自启"
 mkdir -p /data/adb/service.d
-cat > /data/adb/service.d/50-dsh.sh <<'ATSEOF'
+cat > /data/adb/service.d/50-dsh.sh <<ATSEOF
 #!/system/bin/sh
 sleep 25
-sh /data/local/tmp/start-control.sh
-sh /data/local/tmp/dsh-web-boot.sh
+sh $BIN/start-control.sh
+sh $BIN/boot.sh
 ATSEOF
 chmod 755 /data/adb/service.d/50-dsh.sh
 rm -f /data/adb/service.d/99-dsh-web.sh
-
-step "修正属主"
-chown -R "$TUID":"$TGID" "$T" "$TU/home" 2>/dev/null
-chown -R "$TUID":"$TGID" "$WS" 2>/dev/null
-chmod 666 "$RUN"/* 2>/dev/null
-ok "属主已修正为 $TUID:$TGID"
+ok "自启已写入"
 
 step "启动服务"
-sh /data/local/tmp/start-control.sh
-sh /data/local/tmp/dsh-web-boot.sh 2>&1 | tail -5
+sh "$BIN/start-control.sh"
+sh "$BIN/boot.sh" 2>&1 | tail -6
 
 step "校验"
-if "$T/bin/node" -e "const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+if $CHROOT "$ROOTFS" /usr/bin/node -e "const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
     ok "DSH web 正在监听 63615"
 else
     warn "DSH web 未监听，请查看 $RUN/web.log"
 fi
 
+chmod 666 "$RUN"/* 2>/dev/null
 echo "DONE"

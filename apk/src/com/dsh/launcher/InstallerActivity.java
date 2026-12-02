@@ -1,4 +1,4 @@
-package com.dsh.installer;
+package com.dsh.launcher;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -28,8 +28,11 @@ import java.io.InputStreamReader;
 
 public class InstallerActivity extends Activity {
 
-    static final String TERMUX_PREFIX = "/data/data/com.termux/files/usr";
-    static final String DSH_JS = TERMUX_PREFIX + "/lib/node_modules/@deepseek-ai/dsh/lib/bin.js";
+    static final String DSH_ROOT = "/data/local/dsh";
+    static final String ROOTFS = DSH_ROOT + "/rootfs";
+    static final String ROOTFS_MARK = ROOTFS + "/etc/alpine-release";
+    static final String DSH_JS = ROOTFS + "/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js";
+    static final String DSH_PKG = ROOTFS + "/usr/lib/node_modules/@deepseek-ai/dsh/package.json";
     static final String TMP_DIR = "/data/local/tmp";
     static final String INSTALL_SH = TMP_DIR + "/dsh-install.sh";
     static final String UNINSTALL_SH = TMP_DIR + "/dsh-uninstall.sh";
@@ -50,11 +53,13 @@ public class InstallerActivity extends Activity {
     String suPath = null;
     boolean suMaster = false;
     boolean installed = false;
+    boolean panelMode = false;
     int mode = MODE_BUSY;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        panelMode = getIntent() != null && getIntent().getBooleanExtra("panel", false);
         buildUi();
         new DetectTask(this).start();
     }
@@ -80,7 +85,7 @@ public class InstallerActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView title = new TextView(this);
-        title.setText("DSH 安装器");
+        title.setText("DSH");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         title.setTextColor(Color.parseColor("#111114"));
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -168,11 +173,8 @@ public class InstallerActivity extends Activity {
 
     void openPanel() {
         try {
-            Intent i = getPackageManager().getLaunchIntentForPackage("com.dsh.launcher");
-            if (i != null) {
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-            }
+            startActivity(new Intent(this, MainActivity.class));
+            finish();
         } catch (Exception ignored) {
         }
     }

@@ -14,3 +14,7 @@ Thumbs.db
 desktop.ini
 node_modules/
 node_modules.orig/
+
+# build artifacts are published as Release assets only
+/dist/*.apk
+/dist/*.idsig

@@ -1,8 +1,8 @@
 # DeepSeek Harness for Android
 
-把 **DeepSeek Harness（DSH）** 装进安卓手机，并用两个原生 App 全程图形化管理：一个负责安装/卸载，一个负责启停与内置浏览器使用。
+把 **DeepSeek Harness（DSH）** 装进安卓手机：一个 APK 负责安装、启停、卸载，并自带浏览器界面。
 
-面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备，Termux 环境下运行 DSH 本体，完全跑在本机，不依赖电脑。
+面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备。从 2.0 起**不再依赖 Termux**——安装器会下载 Alpine minirootfs 到 `/data/local/dsh`，用 `chroot` 跑起一个真正的 Linux 环境，DSH 完全跑在本机。
 
 ---
 
@@ -10,49 +10,63 @@
 
 | APK | 包名 | 作用 |
 |---|---|---|
-| `DSH-Installer-1.0.apk` | `com.dsh.installer` | 一键安装 / 卸载。自动装 Node.js、npm、DSH 本体与全部依赖，写好权限策略、控制服务和开机自启 |
-| `DSH-Launcher-1.0.apk` | `com.dsh.launcher` | 图形化启动器：启动 / 停止 / 打开界面 / 复制链接，界面自带 WebView |
+| `DSH-2.0.apk` | `com.dsh.launcher` | 安装 + 启动器 + 内置 WebView，一个应用全包 |
 
-两个包独立共存，互不覆盖。
+一个图标，三种状态：
+
+- **未安装** → 居中单个「安装」按钮（两次确认后开始）
+- **已安装** → 直接进启动器：启动 / 停止 / 打开界面 / 复制链接
+- **卸载** → 启动器底部「卸载 DSH」（同样两次确认）
 
 ## 前提
 
 - Android 8.0+（minSdk 26），arm64-v8a
 - **已 root**：KernelSU / Magisk / APatch 任一
-- 已安装 [Termux](https://f-droid.org/packages/com.termux/)（且**打开过一次**完成初始化）
-- 能访问 npm registry
+- 能访问 Alpine 镜像与 npm registry（安装器会自动试 dl-cdn、清华、阿里三个源）
 
-> 注意：DSH 的模型请求走本机网络。实测 Termux 用户 uid 在 root 调起的进程里无法建 socket（netd BPF 拦截），所以 DSH 本体由 root 身份运行，App 通过本地回环端口驱动它。
+不需要装 Termux。
 
 ## 安装
 
-1. 安装两个 APK。
-2. 打开 **DSH 安装器**，首次会提示「未获得 root 权限」。点那行红字跳到 KernelSU，给 `DSH 安装器` 授予 root。
-3. **从最近任务里划掉安装器，再重新打开**（KernelSU 的 mount namespace 只在进程启动时挂载 `su`）。
+1. 安装 `DSH-2.0.apk`，打开。
+2. 首次会提示「未获得 root 权限」。点那行提示跳到 KernelSU / Magisk，给 **DSH** 授予 root。
+3. **从最近任务里划掉 DSH，再重新打开**（root 管理器只在进程启动时挂载 `su`）。
 4. 界面变成「安装」按钮 → 点击 → **两次确认** → 开始安装。
-5. 装完自动启动，界面显示「已安装 · v0.2.2-rc.5 / root 权限正常」。
+5. 装完自动启动 web 服务并进入启动器。
 
-首次安装约 5–10 分钟（取决网络），期间保持屏幕常亮。
+首次安装约 5–15 分钟（取决于网速），下载量约 45 MB（rootfs 3.9 MB + nodejs/git/npm 约 40 MB）。期间保持屏幕常亮。
 
 ## 使用
 
-打开 **DSH** 启动器：
+启动器页面：
 
 - **启动** / **停止**：控制后台 DSH web 服务（默认 `127.0.0.1:63615`）
-- **打开界面**：内置 WebView 直接进入对话页，支持登录弹窗
+- **打开界面**：内置 WebView 直接进对话页，支持登录弹窗
 - **复制链接**：把带 token 的地址复制出来，粘到别的浏览器
+- **卸载 DSH**：清掉 DSH 本体、配置、会话、工作区、chroot 环境与开机自启
 
-卸载走安装器里的「卸载」，同样两次确认。卸载会清掉 DSH 本体、配置、会话、工作区，**但保留 Termux 里的 Node.js 等运行环境**，重装时可直接复用。
+状态卡会显示服务是否在跑、端口、以及当前安装的 DSH 版本。
+
+## 设备上的布局
+
+```
+/data/local/dsh/
+  rootfs/                  Alpine 3.21 minirootfs（aarch64）
+  home/                    bind 到 chroot 的 /root（DSH_HOME、启动脚本、控制服务）
+  bin/                     boot.sh / stop.sh / start-control.sh
+/data/dsh-workspace/       bind 到 chroot 的 /workspace（工作区）
+/data/adb/service.d/50-dsh.sh   开机自启（sleep 25 后拉起控制服务与 web）
+```
+
+控制服务是宿主机上的一个小 node 进程，监听 `127.0.0.1:63616`，路由 `/ping` `/status` `/url` `/start` `/stop`，app 通过它驱动 chroot 里的 DSH。
 
 ## 目录结构
 
 ```
 apk/
-  AndroidManifest.xml          启动器清单
-  installer-manifest.xml       安装器清单
+  AndroidManifest.xml          清单（单 Activity 入口 InstallerActivity）
   res/                         自适应图标（鲸鱼）
-  src/com/dsh/launcher/        MainActivity / WebActivity / Tasks
-  src/com/dsh/installer/       InstallerActivity / Tasks2
+  src/com/dsh/launcher/        InstallerActivity / MainActivity / WebActivity / Tasks / Tasks2
 installer/assets/
   dsh-install.sh               完整安装流程（root 执行）
   dsh-uninstall.sh             卸载与残留校验
@@ -77,32 +91,44 @@ $env:JAVA_HOME           = "C:\Program Files\Java\jdk-21.0.11"
 pwsh -File .\build.ps1
 ```
 
-产物落在 `dist/`。脚本会依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
+产物落在 `dist/DSH-2.0.apk`。脚本依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
 
 改图标：把 256×256 PNG 放到 `tools/icon/exe/exe-256x256.png`，跑 `tools\gen-icons.ps1`。
 
+> 含中文的 `.ps1` 必须存成 **UTF-8 with BOM**，否则 Windows PowerShell 5.1 会按 ANSI 解析并报「意外的标记」。
+
 ## 技术要点（踩过的坑）
 
-这些是让 DSH 在 arm64 安卓上跑起来的关键，源码里都有对应处理：
-
 1. **`process.platform === 'android'`**
-   Termux 的 Node 是 `--dest-os=android` 编译的，`platform` 不是 `linux`。DSH 的原生模块按 `linux-arm64-gnu` 找 binding，直接找不到 → 安装器把 `node-addon-require-builtin` patch 成纯 JS，并用 `node --expose-internals` 启动。
+   Termux 的 Node 是 `--dest-os=android` 编译的，`platform` 不是 `linux`，DSH 的原生模块按 `linux-arm64-gnu` 找 binding 会失败。2.0 换成 Alpine + 官方 linux-arm64 的 Node，这个问题从根上消失，`node-addon-require-builtin` 与 `flock.js` 都不再需要 patch。
 
 2. **`flock is not supported on android-arm64`**
-   `node-addon-system/lib/flock.js` 只认 linux/darwin，安卓直接抛异常，导致每次写会话文件都失败（表现为对话页报错、换模型也没用）。安装器把它 patch 成 no-op。
+   只认 linux/darwin 的 `node-addon-system/lib/flock.js` 在 1.0 里必须打 no-op 补丁；2.0 的 `platform` 是 `linux`，无需处理。
 
 3. **KernelSU 的 `su` 不在 app 的 mount namespace 里**
-   即使已在 KernelSU 里授权，普通 app 的 namespace 里也没有 `/system/bin/su`（`execve` 返回 ENOENT）。必须 `su -M -c` 进 master namespace 才看得到。安装器所有 root 调用都走 `-M`。
+   即使已在管理器里授权，普通 app 的 namespace 里也没有 `/system/bin/su`（`execve` 返回 ENOENT）。必须 `su -M -c` 进 master namespace。安装器所有 root 调用都走 `-M`。
 
 4. **完全权限**
    安装时写入 `~/.dsh/profiles/web/cordis.patch.yml`，把 `sandbox-policy.mode` 硬编码成 `danger-full-access`、`approval.policy` 设为 `never`，不依赖环境变量。
 
-5. **Termux 的 apt 拒绝 root**
-   `apt` / `pkg` 在 root 下直接退出，所以安装器用 `dpkg` + 手动下载 `.deb`，并按索引里的 Version 判断是否真的需要升级（libc++ 27c → 30 这类升级不做就会 `cannot locate symbol`）。
+5. **chroot 需要挂 /proc /dev /sys**
+   否则 node 起不来。安装器在 `rootfs` 里 bind 挂载这四个点（含 home、workspace），卸载时逐个 `umount`（失败退 `umount -l`）。
+
+6. **DNS**
+   chroot 里的 `/etc/resolv.conf` 从 `getprop net.dns1` / `dumpsys connectivity` 抓，兜底 `223.5.5.5`、`119.29.29.29`。
+
+7. **没有 pkill 也能停进程**
+   遍历 `/proc/[0-9]*/cmdline` 找 `dsh/lib/bin.js` 与 `control.js` 再 `kill`，不依赖 procps。
 
 ## 版本记录
 
-**1.0** — 启动器版本号统一为 1.0（versionCode 5）；首次公开发布。
+**2.0**（构建完成，实机验证中，尚未发布 Release）
+- 安装器与启动器合并成单一 APK（`com.dsh.launcher`），一个图标
+- 去掉 Termux 依赖：Alpine minirootfs + chroot，安装/卸载全自动
+- 卸载重写：先 umount 再删目录，末尾做残留校验
+- 已安装时打开 app 直接进启动器，卸载入口移到启动器底部
+
+**1.0** — 首个公开版本：安装器 + 启动器两个 APK，基于 Termux + dpkg。
 
 ## 许可
 

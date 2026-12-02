@@ -29,8 +29,8 @@ public class MainActivity extends Activity {
 
     static final int DEFAULT_PORT = 63615;
     static final int CTRL_PORT = 63616;
-    static final String TERMUX_HOME = "/data/data/com.termux/files/home";
-    static final String LOG = TERMUX_HOME + "/.dsh-run/web.log";
+    static final String DSH_HOME = "/data/local/dsh/home";
+    static final String LOG = DSH_HOME + "/.dsh-run/web.log";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView status;
@@ -101,6 +101,15 @@ public class MainActivity extends Activity {
         sv.addView(logView);
         root.addView(sv, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        TextView uninstall = new TextView(this);
+        uninstall.setText("卸载 DSH");
+        uninstall.setTextSize(12);
+        uninstall.setTextColor(Color.parseColor("#6B6B72"));
+        uninstall.setGravity(android.view.Gravity.CENTER);
+        uninstall.setPadding(0, dp(14), 0, dp(8));
+        uninstall.setOnClickListener(new UninstallClick(this));
+        root.addView(uninstall);
 
         setContentView(root);
         doRefresh();

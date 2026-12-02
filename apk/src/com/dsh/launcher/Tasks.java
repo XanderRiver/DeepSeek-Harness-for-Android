@@ -1,6 +1,23 @@
 package com.dsh.launcher;
 
+import android.content.Intent;
 import android.view.View;
+
+/** 启动器右下角「卸载 DSH」：打开安装/卸载面板（panel 模式）。 */
+final class UninstallClick implements View.OnClickListener {
+
+    private final MainActivity act;
+
+    UninstallClick(MainActivity act) {
+        this.act = act;
+    }
+
+    public void onClick(View v) {
+        Intent i = new Intent(act, InstallerActivity.class);
+        i.putExtra("panel", true);
+        act.startActivity(i);
+    }
+}
 
 /** 按钮点击 -> 转发到 Activity。命名类，避免匿名内部类。 */
 final class ButtonAction implements View.OnClickListener {
@@ -95,7 +112,7 @@ final class RefreshTask implements Runnable {
         int p = act.getPort();
         if (!act.controlOnline()) {
             act.setStatus("⚠ 控制服务未运行\n端口 " + MainActivity.CTRL_PORT + " 无响应\n"
-                    + "请在 Termux 执行：sh /data/local/tmp/start-control.sh");
+                    + "请重装一次安装器，或执行：\nsh /data/local/dsh/bin/start-control.sh");
             act.setLog("控制服务离线，无法读取 DSH 状态。");
             return;
         }
