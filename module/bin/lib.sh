@@ -65,7 +65,20 @@ apply_one_dir() {
     [ $changed -eq 1 ] || return 0
 
     unapply_one "$parent"
-    if mount -t overlay overlay -o "lowerdir=$parent,upperdir=$up,workdir=$wk" "$parent" 2>>"$LOG"; then
+
+    opts="lowerdir=$parent,upperdir=$up,workdir=$wk"
+    # 可选：/data/adb/modules/dsh-system/context 写一行 SELinux 上下文，
+    # overlayfs 会给上层文件统一打这个标签（否则新文件带的是 /data 的 app_data_file）
+    ctx=""
+    if [ -f "$MODDIR/context" ]; then
+        ctx=$(head -1 "$MODDIR/context" 2>/dev/null | tr -d ' \r')
+    fi
+
+    if [ -n "$ctx" ] && mount -t overlay overlay -o "$opts,context=$ctx" "$parent" 2>>"$LOG"; then
+        echo "overlay $parent ctx=$ctx" >> "$MARK"
+        return 0
+    fi
+    if mount -t overlay overlay -o "$opts" "$parent" 2>>"$LOG"; then
         echo "overlay $parent" >> "$MARK"
         return 0
     fi

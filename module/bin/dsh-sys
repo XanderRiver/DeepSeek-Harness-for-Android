@@ -113,6 +113,17 @@ case "$cmd" in
         apply_all
         echo "已应用"
         ;;
+    ctx)
+        need_root
+        if [ -n "$2" ]; then
+            echo "$2" > "$MODDIR/context"
+            echo "上下文已设为 $2（重挂后生效）"
+            touch_dirty
+            wait_apply
+        else
+            if [ -f "$MODDIR/context" ]; then cat "$MODDIR/context"; else echo "(未设置)"; fi
+        fi
+        ;;
     log)
         tail -20 "$LOG" 2>/dev/null || echo "(无日志)"
         ;;

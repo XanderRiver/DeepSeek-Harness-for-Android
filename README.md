@@ -100,6 +100,7 @@ dsh-sys reset-all                    # 全撤销并卸载
 - 改动是「覆盖」不是「替换」：文件在磁盘上原样保留，卸载模块后立刻回到出厂状态
 - 挂载发生在 `system_server` 启动前后，改 `/system/framework` 之类的核心文件属于自找麻烦，改 `/system/etc`、`/system/bin` 下的单个文件足够
 - 写 `/system/etc/hosts` 这类文件时，App 进程要重启才能看到新内容（libc 缓存）
+- 新文件默认带 `/data` 的 `app_data_file` 标签，给系统读会被 SELinux 挡。要让它「像系统文件」：`dsh-sys ctx u:object_r:system_file:s0`（写进 `context` 文件，之后每次挂载都用 `context=` 选项）
 
 构建产物：`dist/DSH-System-2.0.zip`（`build.ps1` 末尾自动打包）。
 
