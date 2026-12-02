@@ -431,10 +431,24 @@ for p in /proc/[0-9]*; do
 done
 sleep 1
 
+# 控制服务要鉴权：只有拿到 63616 token 的调用方才能 start/stop。
+# token 存在两处——chroot 里自己用，app 私有目录里给启动器读（其他 app 读不到）。
+APPFILES=/data/data/com.dsh.launcher/files
+CTOK=$(cat "$RUN/control.token" 2>/dev/null)
+[ -n "$CTOK" ] || { CTOK=$(tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32); }
+echo "$CTOK" > "$RUN/control.token"; chmod 600 "$RUN/control.token" 2>/dev/null
+mkdir -p "$APPFILES" 2>/dev/null
+echo "$CTOK" > "$APPFILES/control.token" 2>/dev/null
+U=$(stat -c %u /data/data/com.dsh.launcher 2>/dev/null)
+G=$(stat -c %g /data/data/com.dsh.launcher 2>/dev/null)
+[ -n "$U" ] && chown "$U:$G" "$APPFILES/control.token" 2>/dev/null
+chmod 600 "$APPFILES/control.token" 2>/dev/null
+
 # HOME 必须显式给出：从 app / service.d 继承到的 HOME 是 /，dsh 会去读 /.dsh
 setsid $CHROOT "$ROOTFS" /usr/bin/env -i \
     HOME=/root \
     DSH_HOME=/root/.dsh \
+    DSH_CTL_TOKEN=$CTOK \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LANG=C.UTF-8 \
     /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
@@ -542,6 +556,12 @@ const RUN = '/root/.dsh-run';
 const LOG = RUN + '/web.log';
 const BOOT = '/root/boot.sh';
 const STOP = '/root/stop.sh';
+// 63616 只绑 loopback，但设备上任何 app 都能访问 loopback，所以再要一个共享 token。
+// 优先用启动器注入的环境变量，其次读 host 写好的文件（chroot 内 boot.sh 直接拉起时走这条）。
+const TOKEN = (() => {
+  if (process.env.DSH_CTL_TOKEN) return process.env.DSH_CTL_TOKEN.trim();
+  try { return fs.readFileSync(RUN + '/control.token', 'utf8').trim(); } catch (e) { return ''; }
+})();
 
 function readUrl() {
   try {
@@ -574,6 +594,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
     res.end(body);
   };
+  const need = TOKEN;
+  if (need && req.headers['x-dsh-token'] !== need) return send(401, { error: 'unauthorized' });
   if (path === '/ping') return send(200, { pong: true, pid: process.pid });
   if (path === '/url') return send(200, { url: readUrl() });
   if (path === '/status') {

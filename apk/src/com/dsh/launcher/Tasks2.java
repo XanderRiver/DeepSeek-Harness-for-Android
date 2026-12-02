@@ -307,13 +307,28 @@ class InstallTask extends Thread {
 
         boolean present = act.runSu("test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT").contains("DSH_PRESENT");
         if (code == 0 && present) {
-            act.setStatus("安装完成\n\nDSH 已就绪，可返回桌面使用「DSH」", Colors.GREEN);
+            act.setStatus("安装完成\n\n正在进入启动器…", Colors.GREEN);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
             act.showRepair(true);
+            act.ui.postDelayed(new JumpPost(act), 1200L);
         } else {
             act.setStatus("安装未完成（退出码 " + code + "）\n\n请查看下方日志定位原因", Colors.RED);
             act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
         }
+    }
+}
+
+/** UI 线程：安装完成后自动进启动器。 */
+class JumpPost implements Runnable {
+    private final InstallerActivity act;
+
+    JumpPost(InstallerActivity a) {
+        act = a;
+    }
+
+    public void run() {
+        if (act.isFinishing() || act.isDestroyed()) return;
+        act.gotoMain();
     }
 }
 

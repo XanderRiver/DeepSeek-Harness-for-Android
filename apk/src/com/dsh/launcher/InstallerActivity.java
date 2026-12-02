@@ -207,6 +207,11 @@ public class InstallerActivity extends Activity {
         }
     }
 
+    /** 安装成功后自动进启动器，省得用户自己找。 */
+    void gotoMain() {
+        openPanel();
+    }
+
     void openRootManager() {
         String[] pkgs = {"me.weishu.kernelsu", "com.rifsxd.ksunext", "me.bmax.apatch",
                 "com.topjohnwu.magisk", "io.github.vvb2060.magisk"};

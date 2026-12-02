@@ -122,6 +122,12 @@ final class RefreshTask implements Runnable {
             return;
         }
         String j = act.api("/status");
+        if (j != null && j.contains("unauthorized")) {
+            act.setStatus("⚠ 控制服务拒绝访问\n凭据缺失或不匹配\n请点底部「卸载 DSH」旁边的"
+                    + "「重新安装（修复）」重建一次");
+            act.setLog(j);
+            return;
+        }
         boolean up = MainActivity.jsonBool(j, "running") || act.portOpen(p);
         String url = MainActivity.jsonStr(j, "url");
         if (up) {
@@ -146,6 +152,11 @@ final class StartTask implements Runnable {
         int p = act.getPort();
         long t0 = System.currentTimeMillis();
         String j = act.api("/start");
+        if (j != null && j.contains("unauthorized")) {
+            act.setStatus("✕ 控制服务拒绝访问\n凭据缺失或不匹配\n请「重新安装（修复）」");
+            act.setLog(j);
+            return;
+        }
         boolean up = MainActivity.jsonBool(j, "ok") || act.portOpen(p);
         long dt = (System.currentTimeMillis() - t0) / 1000L;
         String url = MainActivity.jsonStr(j, "url");
@@ -170,6 +181,11 @@ final class StopTask implements Runnable {
     public void run() {
         int p = act.getPort();
         String j = act.api("/stop");
+        if (j != null && j.contains("unauthorized")) {
+            act.setStatus("✕ 控制服务拒绝访问\n凭据缺失或不匹配\n请「重新安装（修复）」");
+            act.setLog(j);
+            return;
+        }
         boolean up = act.portOpen(p);
         act.setStatus(up ? "⚠ 仍在运行\n端口 " + p + " 仍有响应" : "○ 已停止");
         act.setLog(j);

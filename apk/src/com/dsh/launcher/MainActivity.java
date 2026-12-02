@@ -189,6 +189,23 @@ public class MainActivity extends Activity {
         logView.setText(cur + s + "\n");
     }
 
+    /** 控制服务的共享 token，由安装脚本以 root 写进应用私有目录。 */
+    String ctlToken() {
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), "control.token");
+            if (!f.exists()) return "";
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            r.close();
+            return sb.toString().trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** 调本机 root 控制服务（127.0.0.1:63616），返回原始 JSON 文本。 */
     String api(String path) {
         HttpURLConnection c = null;
@@ -198,6 +215,8 @@ public class MainActivity extends Activity {
             c.setReadTimeout(150000);
             c.setRequestMethod("GET");
             c.setUseCaches(false);
+            String tok = ctlToken();
+            if (tok.length() > 0) c.setRequestProperty("X-DSH-Token", tok);
             int code = c.getResponseCode();
             InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in == null) return "ERR HTTP " + code;

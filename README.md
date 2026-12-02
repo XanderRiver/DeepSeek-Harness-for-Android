@@ -2,7 +2,7 @@
 
 把 **DeepSeek Harness（DSH）** 装进安卓手机：一个 APK 负责安装、启停、卸载，并自带浏览器界面。
 
-面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备。安装器会下载 Alpine minirootfs 到 `/data/local/dsh`，用 `chroot` 跑起一个真正的 Linux 环境，DSH 完全跑在本机。
+面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备。从 2.0 起**不再依赖 Termux**——安装器会下载 Alpine minirootfs 到 `/data/local/dsh`，用 `chroot` 跑起一个真正的 Linux 环境，DSH 完全跑在本机。
 
 ---
 
@@ -23,6 +23,8 @@
 - Android 8.0+（minSdk 26），arm64-v8a
 - **已 root**：KernelSU / Magisk / APatch 任一
 - 能访问 Alpine 镜像与 npm registry（安装器会自动试 dl-cdn、清华、阿里三个源）
+
+不需要装 Termux。
 
 ## 安装
 
@@ -58,7 +60,7 @@
 
 控制服务是宿主机上的一个小 node 进程，监听 `127.0.0.1:63616`，路由 `/ping` `/status` `/url` `/start` `/stop`，app 通过它驱动 chroot 里的 DSH。
 
-## 可选模块（未发布）：让 DSH 改写 /system（且开机不被还原）
+## 可选模块：让 DSH 改写 /system（且开机不被还原）
 
 Android 10 以后 `/system` 是只读的 erofs + dm-verity，Magisk / KernelSU 的「临时挂载」又活不过重启。`module/` 里是一个配套模块 `dsh-system`，用**目录级 overlayfs** 把改动落到 `/data`：
 
