@@ -101,6 +101,8 @@ dsh-sys reset-all                    # 全撤销并卸载
 - 挂载发生在 `system_server` 启动前后，改 `/system/framework` 之类的核心文件属于自找麻烦，改 `/system/etc`、`/system/bin` 下的单个文件足够
 - 写 `/system/etc/hosts` 这类文件时，App 进程要重启才能看到新内容（libc 缓存）
 - 新文件默认带 `/data` 的 `app_data_file` 标签，给系统读会被 SELinux 挡。要让它「像系统文件」：`dsh-sys ctx u:object_r:system_file:s0`（写进 `context` 文件，之后每次挂载都用 `context=` 选项）
+- 卸载前先 `dsh-sys reset-all`，或者直接跑 `uninstall.sh`。挂载本来就活不过重启，撤模块再重启一定是干净的；要防的是**当前这次开机**——模块目录一删，overlay 的 upperdir 就没了，挂载变悬空（读 lower 还行，写入 EIO、`umount` 可能卡住），只能重启恢复
+- 模块被**禁用**（不是删除）时 Magisk / KernelSU 不跑它的 `post-fs-data.sh`，开机不会重挂，系统就是原样——这正是「关掉模块即还原」的语义
 
 构建产物：`dist/DSH-System-2.0.zip`（`build.ps1` 末尾自动打包）。
 
