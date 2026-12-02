@@ -60,6 +60,49 @@
 
 控制服务是宿主机上的一个小 node 进程，监听 `127.0.0.1:63616`，路由 `/ping` `/status` `/url` `/start` `/stop`，app 通过它驱动 chroot 里的 DSH。
 
+## 可选模块：让 DSH 改写 /system（且开机不被还原）
+
+Android 10 以后 `/system` 是只读的 erofs + dm-verity，Magisk / KernelSU 的「临时挂载」又活不过重启。`module/` 里是一个配套模块 `dsh-system`，用**目录级 overlayfs** 把改动落到 `/data`：
+
+```
+/data/adb/modules/dsh-system/
+  upper/system/etc/hosts        ← 你写的新内容（按绝对路径镜像）
+  whiteout/system/etc/xxx       ← 标记删除
+  ovl/system%etc/upper|work     ← overlay 的 upperdir / workdir
+```
+
+开机时 `post-fs-data.sh` 在每个被改过的目录上挂一层 overlay（`lowerdir=/system/etc` + `upperdir` 指向模块目录），重启后自动重挂，**不会被系统还原**；不需要改真实分区、不需要关 verity、也不需要重新打包 system 镜像。
+
+安装：
+
+```sh
+# 手动（推荐，root shell 里）
+sh /sdcard/module/install.sh
+# 或者把 dist/DSH-System-2.0.zip 丢进 KernelSU / Magisk 的「从本地安装」
+```
+
+用法（宿主 shell 里）：
+
+```sh
+dsh-sys status                       # 后端能力、挂了多少
+dsh-sys put ./hosts /system/etc/hosts # 覆盖或新增，立刻生效
+dsh-sys rm /system/etc/thermal.conf   # 让系统看不到这个文件
+dsh-sys ls                           # 已保存的改动
+dsh-sys reset /system/etc/hosts      # 撤销一条
+dsh-sys reset-all                    # 全撤销并卸载
+```
+
+在 DSH 里（chroot 内）直接调用同名命令即可——`/opt/dsh-system` 是模块目录的 bind，`dsh-sys` 会以纯文件协议把请求塞进 `queue/`，由宿主侧 `dsh-sysd` 在**全局挂载命名空间**完成挂载，所以 chroot 里的进程也能改到系统视图。
+
+几个约束：
+
+- 内核要支持 `CONFIG_OVERLAY_FS`（KernelSU 常规内核都带）。探测失败会退化成 `bind`——只能覆盖**已存在**的文件，新增文件无效，日志里会写 `WARN overlay 不可用`
+- 改动是「覆盖」不是「替换」：文件在磁盘上原样保留，卸载模块后立刻回到出厂状态
+- 挂载发生在 `system_server` 启动前后，改 `/system/framework` 之类的核心文件属于自找麻烦，改 `/system/etc`、`/system/bin` 下的单个文件足够
+- 写 `/system/etc/hosts` 这类文件时，App 进程要重启才能看到新内容（libc 缓存）
+
+构建产物：`dist/DSH-System-2.0.zip`（`build.ps1` 末尾自动打包）。
+
 ## 目录结构
 
 ```
@@ -71,6 +114,16 @@ installer/assets/
   dsh-install.sh               完整安装流程（root 执行）
   dsh-uninstall.sh             卸载与残留校验
 device-scripts/                调试用的设备侧脚本（部署到 /data/local/tmp）
+module/                        可选配套 Magisk / KernelSU 模块（dsh-system）
+  module.prop
+  post-fs-data.sh              开机早期把已保存的改动挂回去
+  service.sh                   拉起 dsh-sysd 守护进程
+  bin/lib.sh                   挂载逻辑（overlay 优先，bind 兜底）
+  bin/dsh-sys                  宿主机 CLI
+  bin/dsh-sys-client           chroot 内 CLI（纯文件协议）
+  bin/dsh-sysd                 全局命名空间守护进程
+  install.sh                   手动安装 / 卸载
+  META-INF/                    Magisk / KernelSU zip 安装入口
 tools/
   extract-exe-icon.ps1         从 Windows 版 DSH 的 exe 里抠图标
   gen-icons.ps1                生成各密度 mipmap
@@ -127,6 +180,7 @@ pwsh -File .\build.ps1
 - 去掉 Termux 依赖：Alpine minirootfs + chroot，安装/卸载全自动
 - 卸载重写：先 umount 再删目录，末尾做残留校验
 - 已安装时打开 app 直接进启动器，卸载入口移到启动器底部
+- 新增可选模块 `dsh-system`：目录级 overlayfs 改写 `/system`，开机自动重挂
 
 **1.0** — 首个公开版本：安装器 + 启动器两个 APK，基于 Termux + dpkg。
 

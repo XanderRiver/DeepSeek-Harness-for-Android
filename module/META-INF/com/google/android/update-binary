@@ -1,0 +1,25 @@
+#!/sbin/sh
+# dsh-skip-sensitive: 设备绝对路径（/data/adb），模块只在 Android 上运行
+#
+# Magisk / KernelSU 通用安装脚本：把 zip 解开、摆好目录、设权限。
+
+umask 022
+
+ZIPFILE=$3
+[ -n "${MODPATH:-}" ] || MODPATH=/data/adb/modules_update/dsh-system
+
+rm -rf "$MODPATH"
+mkdir -p "$MODPATH" || exit 1
+
+unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >/dev/null 2>&1 || exit 1
+
+cd "$MODPATH" || exit 1
+mkdir -p upper whiteout ovl state queue
+
+chmod 755 bin/dsh-sys bin/dsh-sysd bin/dsh-sys-client 2>/dev/null
+chmod 755 post-fs-data.sh service.sh uninstall.sh install.sh 2>/dev/null
+chmod 644 bin/lib.sh module.prop 2>/dev/null
+rm -f install.sh disable remove 2>/dev/null
+
+echo "DSH 系统分区改写：已安装到 $MODPATH"
+exit 0

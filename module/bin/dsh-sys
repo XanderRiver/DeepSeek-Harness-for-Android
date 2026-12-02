@@ -1,0 +1,122 @@
+#!/system/bin/sh
+# dsh-skip-sensitive: 设备绝对路径（/system /data/adb），模块只在 Android 上运行
+#
+# dsh-sys — 让 DSH（或其他程序）间接改写 /system、/vendor、/product
+# 改动保存在模块目录里，重启后自动重新挂载；不触碰真实分区。
+
+. /data/adb/modules/dsh-system/bin/lib.sh
+
+usage() {
+    cat <<'EOF'
+dsh-sys — DSH 系统分区改写工具
+
+  status                 后端能力与当前挂载
+  ls                     列出已保存的改动
+  put <本地文件> <路径>   覆盖或新增，例如 put ./hosts /system/etc/hosts
+  rm <路径>              从系统里删除该路径（whiteout）
+  reset <路径>           撤销该路径的改动
+  reset-all              撤销全部改动并卸载
+  apply                  立即生效（不重启）
+  log                    查看日志尾
+EOF
+}
+
+need_root() { [ "$(id -u)" = 0 ] || { echo "需要 root"; exit 1; }; }
+
+wait_apply() {
+    i=0
+    while [ -f "$MODDIR/dirty" ] && [ $i -lt 25 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+}
+
+touch_dirty() { date > "$MODDIR/dirty"; }
+
+cmd=${1:-status}
+case "$cmd" in
+    status)
+        echo "模块目录: $MODDIR"
+        [ -f "$MODDIR/module.prop" ] && echo "模块状态: 已安装" || echo "模块状态: 缺失"
+        echo "改动条目: $(list_targets | grep -c . 2>/dev/null || echo 0)"
+        echo "overlay : $(grep -c '^overlay ' "$MARK" 2>/dev/null || echo 0) 个挂载"
+        echo "bind    : $(grep -c '^bind ' "$MARK" 2>/dev/null || echo 0) 个挂载"
+        if [ -f "$MARK" ]; then
+            echo "最近应用: $(grep '^applied ' "$MARK" | tail -1)"
+        fi
+        pgrep -f dsh-sysd >/dev/null 2>&1 && echo "守护进程: 运行中" || echo "守护进程: 未运行"
+        ;;
+    ls)
+        list_targets | while read -r t; do
+            [ -z "$t" ] && continue
+            if [ -f "$WHITE$t" ]; then
+                echo "删  $t"
+            else
+                echo "改  $t  ($(wc -c < "$UPPER$t" 2>/dev/null | tr -d ' ') 字节)"
+            fi
+        done
+        ;;
+    cat)
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys cat <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        if [ -f "$WHITE$t" ]; then echo "(已标记删除)"; exit 0; fi
+        if [ -f "$UPPER$t" ]; then cat "$UPPER$t"; else cat "$t" 2>/dev/null || echo "(不存在)"; fi
+        ;;
+    put)
+        need_root
+        src=$2
+        t=$3
+        [ -n "$src" ] && [ -n "$t" ] || { echo "用法: dsh-sys put <本地文件> <路径>"; exit 1; }
+        [ -f "$src" ] || { echo "源文件不存在: $src"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        mkdir -p "$(dirname "$UPPER$t")"
+        cp -f "$src" "$UPPER$t" || { echo "写入失败"; exit 1; }
+        rm -f "$WHITE$t"
+        touch_dirty
+        wait_apply
+        echo "已写入 $t（$(wc -c < "$UPPER$t" | tr -d ' ') 字节）"
+        ;;
+    rm)
+        need_root
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys rm <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        mkdir -p "$(dirname "$WHITE$t")"
+        : > "$WHITE$t"
+        rm -f "$UPPER$t"
+        touch_dirty
+        wait_apply
+        echo "已标记删除 $t"
+        ;;
+    reset)
+        need_root
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys reset <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        rm -f "$UPPER$t" "$WHITE$t"
+        touch_dirty
+        wait_apply
+        echo "已撤销 $t"
+        ;;
+    reset-all)
+        need_root
+        rm -rf "$UPPER" "$WHITE"
+        mkdir -p "$UPPER" "$WHITE"
+        unapply_all
+        touch_dirty
+        wait_apply
+        echo "已撤销全部改动"
+        ;;
+    apply)
+        need_root
+        apply_all
+        echo "已应用"
+        ;;
+    log)
+        tail -20 "$LOG" 2>/dev/null || echo "(无日志)"
+        ;;
+    *)
+        usage
+        ;;
+esac

@@ -34,7 +34,7 @@ done
 sleep 2
 
 step "解除挂载"
-for m in proc dev sys root workspace; do
+for m in opt/dsh-system proc dev sys root workspace; do
     if mountpoint -q "$ROOTFS/$m" 2>/dev/null; then
         umount "$ROOTFS/$m" 2>/dev/null || umount -l "$ROOTFS/$m" 2>/dev/null
     fi

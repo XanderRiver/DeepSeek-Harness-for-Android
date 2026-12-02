@@ -10,6 +10,7 @@ BIN=$DH/bin
 RUN=$DHOME/.dsh-run
 WS=/data/dsh-workspace
 TMP=/data/local/tmp
+SYS_MOD=/data/adb/modules/dsh-system
 
 ALPINE_VER=3.21
 ALPINE_REL=3.21.3
@@ -46,7 +47,15 @@ chmod 755 /data/local 2>/dev/null
 
 # ---------- 挂载 ----------
 mount_all() {
-    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/tmp"
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/tmp" "$ROOTFS/opt"
+
+    # 装了 dsh-system 模块时，把模块目录挂进 chroot，DSH 里就能用 dsh-sys
+    if [ -d "$SYS_MOD" ]; then
+        mkdir -p "$ROOTFS/opt/dsh-system"
+        if ! mountpoint -q "$ROOTFS/opt/dsh-system" 2>/dev/null; then
+            mount --bind "$SYS_MOD" "$ROOTFS/opt/dsh-system" 2>/dev/null
+        fi
+    fi
 
     if ! mountpoint -q "$ROOTFS/proc" 2>/dev/null; then
         mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null
@@ -218,12 +227,16 @@ elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
 fi
 [ -n "$CHROOT" ] || { echo "no chroot"; exit 1; }
 
-mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace"
+mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/opt"
 mountpoint -q "$ROOTFS/proc" 2>/dev/null || { mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null; }
 mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
 mountpoint -q "$ROOTFS/sys"  2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null
 mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
 mountpoint -q "$ROOTFS/workspace" 2>/dev/null || mount --bind "$WS" "$ROOTFS/workspace" 2>/dev/null
+if [ -d /data/adb/modules/dsh-system ]; then
+    mkdir -p "$ROOTFS/opt/dsh-system"
+    mountpoint -q "$ROOTFS/opt/dsh-system" 2>/dev/null || mount --bind /data/adb/modules/dsh-system "$ROOTFS/opt/dsh-system" 2>/dev/null
+fi
 
 DNS=""
 D1=$(getprop net.dns1 2>/dev/null); D2=$(getprop net.dns2 2>/dev/null)
@@ -293,7 +306,11 @@ LOG=$RUN/web.log
 PIDF=$RUN/web.pid
 DJS=/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
 
-mkdir -p "$RUN" /workspace
+mkdir -p "$RUN" /workspace "$HOME/.dsh-bin"
+if [ -x /opt/dsh-system/bin/dsh-sys-client ]; then
+    ln -sf /opt/dsh-system/bin/dsh-sys-client "$HOME/.dsh-bin/dsh-sys" 2>/dev/null
+fi
+export PATH="$HOME/.dsh-bin:$PATH"
 
 if [ -f "$PIDF" ]; then
     OLD=$(cat "$PIDF" 2>/dev/null)

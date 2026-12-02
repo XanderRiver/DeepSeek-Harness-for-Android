@@ -1,0 +1,6 @@
+id=dsh-system
+name=DSH 系统分区改写
+version=2.0
+versionCode=1
+author=XanderRiver
+description=让 DSH（或其他程序）间接改写 /system、/vendor、/product：改动保存在模块目录里，开机自动重新挂载，不触碰真实分区，也不依赖分区可写。

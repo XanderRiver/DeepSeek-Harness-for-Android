@@ -1,0 +1,98 @@
+#!/bin/sh
+# dsh-skip-sensitive: 设备绝对路径（/data/adb），模块只在 Android 上运行
+#
+# dsh-sys（chroot 版）— 纯文件协议，不 exec 宿主机的 sh。
+# 挂载由宿主侧的 dsh-sysd 在全局命名空间完成，chroot 里只负责递请求。
+#
+#   dsh-sys status | ls | cat <路径>
+#   dsh-sys put <本地文件> <路径>
+#   dsh-sys rm <路径>
+#   dsh-sys reset <路径>
+
+MODDIR=${DSH_SYS_MODDIR:-/opt/dsh-system}
+UPPER=$MODDIR/upper
+WHITE=$MODDIR/whiteout
+QUEUE=$MODDIR/queue
+MARK=$MODDIR/state
+
+wait_ok() {
+    id=$1
+    i=0
+    while [ $i -lt 75 ]; do
+        if [ -f "$QUEUE/$id.ok" ]; then
+            cat "$QUEUE/$id.ok"
+            rm -f "$QUEUE/$id.ok"
+            return 0
+        fi
+        if [ -f "$QUEUE/$id.err" ]; then
+            cat "$QUEUE/$id.err" >&2
+            rm -f "$QUEUE/$id.err"
+            return 1
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    echo "err timeout（dsh-sysd 没响应，检查模块是否在运行）" >&2
+    return 1
+}
+
+newid() { echo "$(date +%s)$$-$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')"; }
+
+cmd=${1:-status}
+case "$cmd" in
+    status)
+        echo "模块目录: $MODDIR"
+        echo "改动条目: $(ls -1 "$UPPER" 2>/dev/null | wc -l | tr -d ' ') 个顶层目录"
+        if [ -f "$MARK" ]; then
+            grep '^applied ' "$MARK" 2>/dev/null | tail -1
+        fi
+        [ -d "$QUEUE" ] && echo "队列: 可用" || echo "队列: 缺失"
+        ;;
+    ls)
+        if [ -d "$UPPER" ]; then
+            (cd "$UPPER" && find . -type f 2>/dev/null | sed 's#^\.##')
+        fi
+        if [ -d "$WHITE" ]; then
+            (cd "$WHITE" && find . -type f 2>/dev/null | sed 's#^\.##' | while read -r t; do echo "删  $t"; done)
+        fi
+        ;;
+    cat)
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys cat <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        [ -f "$WHITE$t" ] && { echo "(已标记删除)"; exit 0; }
+        [ -f "$UPPER$t" ] && { cat "$UPPER$t"; exit 0; }
+        echo "(未改写)"
+        ;;
+    put)
+        src=$2
+        t=$3
+        [ -n "$src" ] && [ -n "$t" ] || { echo "用法: dsh-sys put <本地文件> <路径>"; exit 1; }
+        [ -f "$src" ] || { echo "源文件不存在: $src"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        id=$(newid)
+        cp -f "$src" "$QUEUE/$id.body" || { echo "写入失败"; exit 1; }
+        echo "$t" > "$QUEUE/$id.req"
+        wait_ok "$id"
+        ;;
+    rm)
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys rm <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        id=$(newid)
+        : > "$QUEUE/$id.del"
+        echo "$t" > "$QUEUE/$id.req"
+        wait_ok "$id"
+        ;;
+    reset)
+        t=$2
+        [ -n "$t" ] || { echo "用法: dsh-sys reset <路径>"; exit 1; }
+        case "$t" in /*) ;; *) t=/$t ;; esac
+        rm -f "$UPPER$t" "$WHITE$t" 2>/dev/null
+        date > "$MODDIR/dirty"
+        echo "已撤销 $t"
+        ;;
+    *)
+        echo "用法: dsh-sys status|ls|cat <路径>|put <源> <路径>|rm <路径>|reset <路径>"
+        ;;
+esac

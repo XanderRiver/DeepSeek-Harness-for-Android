@@ -176,3 +176,38 @@ Build-Apk -Name "dsh-android" -Manifest "$apkDir\AndroidManifest.xml" -Sources $
 Write-Host ""
 Write-Host "=== 产物 ===" -ForegroundColor Yellow
 Get-ChildItem "$out\*.apk" | ForEach-Object { Write-Host "  $($_.Name)  $($_.Length) bytes" }
+
+function Build-Module {
+    param(
+        [string]$Source,
+        [string]$Artifact
+    )
+
+    Write-Host ""
+    Write-Host "########## module: $Artifact ##########" -ForegroundColor Magenta
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $final = "$out\$Artifact"
+    if (Test-Path $final) { Remove-Item $final -Force }
+
+    $srcRoot = (Resolve-Path $Source).Path.TrimEnd('\')
+    $zip = [System.IO.Compression.ZipFile]::Open($final, 'Create')
+    try {
+        Get-ChildItem $srcRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($srcRoot.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal)
+            Write-Host "  $rel  $($_.Length) bytes"
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $f = Get-Item $final
+    Write-Host "OK: $($f.FullName)  $($f.Length) bytes" -ForegroundColor Green
+}
+
+if (Test-Path "$root\module\module.prop") {
+    Build-Module -Source "$root\module" -Artifact "DSH-System-2.0.zip"
+}

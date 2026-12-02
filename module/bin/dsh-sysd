@@ -1,0 +1,60 @@
+#!/system/bin/sh
+# dsh-skip-sensitive: 设备绝对路径（/data/adb），模块只在 Android 上运行
+#
+# dsh-sysd — 常驻全局挂载命名空间：
+#   1) 处理 queue/ 里的请求（来自 chroot 内的 dsh-sys，纯文件协议）
+#   2) 盯着 dirty 标记，把宿主机侧的改动立刻挂上去
+# 由 service.sh 启动。
+
+. /data/adb/modules/dsh-system/bin/lib.sh
+
+QUEUE=$MODDIR/queue
+mkdir -p "$UPPER" "$WHITE" "$OVL" "$QUEUE" 2>/dev/null
+
+apply_all
+
+need_apply=0
+
+process_queue() {
+    for req in "$QUEUE"/*.req; do
+        [ -f "$req" ] || continue
+        id=${req%.req}
+        tgt=$(head -1 "$req" 2>/dev/null)
+        if [ -z "$tgt" ]; then
+            rm -f "$req"
+            continue
+        fi
+        case "$tgt" in /*) ;; *) tgt=/$tgt ;; esac
+
+        if [ -f "$id.body" ]; then
+            mkdir -p "$(dirname "$UPPER$tgt")"
+            if cp -f "$id.body" "$UPPER$tgt" 2>/dev/null; then
+                rm -f "$WHITE$tgt"
+                echo "ok put $tgt" > "$id.ok"
+            else
+                echo "err write $tgt" > "$id.err"
+            fi
+        elif [ -f "$id.del" ]; then
+            mkdir -p "$(dirname "$WHITE$tgt")"
+            : > "$WHITE$tgt"
+            rm -f "$UPPER$tgt"
+            echo "ok rm $tgt" > "$id.ok"
+        else
+            echo "err no-payload" > "$id.err"
+        fi
+
+        rm -f "$req" "$id.body" "$id.del"
+        need_apply=1
+    done
+}
+
+while true; do
+    process_queue
+    if [ -f "$MODDIR/dirty" ] || [ "$need_apply" = "1" ]; then
+        rm -f "$MODDIR/dirty"
+        need_apply=0
+        unapply_all
+        apply_all
+    fi
+    sleep 1
+done
