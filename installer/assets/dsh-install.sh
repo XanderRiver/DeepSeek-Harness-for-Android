@@ -74,6 +74,27 @@ chmod 755 "$DH" "$DHOME" "$BIN" "$RUN" "$WS"
 chmod 755 /data/local 2>/dev/null
 
 # ---------- 挂载 ----------
+# 工作区挂载：先清掉历史叠加与自引用软链，再只挂一层。
+# 早期版本在 $ROOTFS/workspace 是挂载点时执行 ln -sfn，把 /data/dsh-workspace
+# 链接进了它自己；随后 mount --bind 又跟着软链把 $WS 挂到 $WS 上，越积越多。
+mount_ws() {
+    [ -L "$WS/dsh-workspace" ] && rm -f "$WS/dsh-workspace"
+    n=0
+    while [ "$n" -lt 300 ] && grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts; do
+        umount "$ROOTFS/data/dsh-workspace" 2>/dev/null || break
+        n=$((n + 1))
+    done
+    n=0
+    while [ "$n" -lt 300 ] && grep -q " $WS " /proc/mounts; do
+        umount "$WS" 2>/dev/null || break
+        n=$((n + 1))
+    done
+    mkdir -p "$ROOTFS/data/dsh-workspace" 2>/dev/null
+    if ! grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts; then
+        mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null
+    fi
+}
+
 mount_all() {
     mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" "$ROOTFS/opt" "$ROOTFS/data/dsh-workspace"
 
@@ -97,10 +118,8 @@ mount_all() {
     if ! mountpoint -q "$ROOTFS/root" 2>/dev/null; then
         mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
     fi
-    if ! mountpoint -q "$ROOTFS/data/dsh-workspace" 2>/dev/null; then
-        mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null
-    fi
-    ln -sfn /data/dsh-workspace "$ROOTFS/workspace" 2>/dev/null
+    mount_ws
+
     chmod 1777 "$ROOTFS/tmp" 2>/dev/null
 
     if [ -d "$ROOTFS/proc/1" ]; then
@@ -321,12 +340,26 @@ elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
 fi
 [ -n "$CHROOT" ] || { echo "no chroot"; exit 1; }
 
-mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/workspace" "$ROOTFS/opt"
+mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/opt" "$ROOTFS/data/dsh-workspace"
 mountpoint -q "$ROOTFS/proc" 2>/dev/null || { mount --bind /proc "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null; }
 mountpoint -q "$ROOTFS/dev"  2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null
 mountpoint -q "$ROOTFS/sys"  2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null
 mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
-mkdir -p "$ROOTFS/data/dsh-workspace" 2>/dev/null; mountpoint -q "$ROOTFS/data/dsh-workspace" 2>/dev/null || mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null; ln -sfn /data/dsh-workspace "$ROOTFS/workspace" 2>/dev/null
+
+# 工作区：先清自引用软链与历史叠加，再只挂一层（旧版本每修一次就多叠一层）
+[ -L "$WS/dsh-workspace" ] && rm -f "$WS/dsh-workspace"
+n=0
+while [ "$n" -lt 300 ] && grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts; do
+    umount "$ROOTFS/data/dsh-workspace" 2>/dev/null || break
+    n=$((n + 1))
+done
+n=0
+while [ "$n" -lt 300 ] && grep -q " $WS " /proc/mounts; do
+    umount "$WS" 2>/dev/null || break
+    n=$((n + 1))
+done
+mkdir -p "$ROOTFS/data/dsh-workspace" 2>/dev/null
+grep -q " $ROOTFS/data/dsh-workspace " /proc/mounts || mount --bind "$WS" "$ROOTFS/data/dsh-workspace" 2>/dev/null
 if [ -d /data/adb/modules/dsh-system ]; then
     mkdir -p "$ROOTFS/opt/dsh-system"
     mountpoint -q "$ROOTFS/opt/dsh-system" 2>/dev/null || mount --bind /data/adb/modules/dsh-system "$ROOTFS/opt/dsh-system" 2>/dev/null
@@ -555,14 +588,14 @@ const server = http.createServer((req, res) => {
     const q = new URL(req.url || '/', 'http://127.0.0.1');
     const readPath = q.searchParams.get('read');
     if (readPath) {
-      const ok = readPath.indexOf('/root/.dsh') === 0 || readPath.indexOf('/root/.dsh-run') === 0;
+      const ok = readPath.indexOf('/root/.dsh') === 0 || readPath.indexOf('/root/.dsh-run') === 0 || readPath.indexOf('/data/dsh-workspace') === 0;
       if (!ok) return send(403, { error: 'path not allowed' });
       try { return send(200, { path: readPath, text: fs.readFileSync(readPath, 'utf8').slice(-8000) }); }
       catch (e) { return send(200, { path: readPath, error: e.message }); }
     }
     const listPath = q.searchParams.get('ls');
     if (listPath) {
-      const ok = listPath.indexOf('/root/.dsh') === 0 || listPath.indexOf('/root/.dsh-run') === 0;
+      const ok = listPath.indexOf('/root/.dsh') === 0 || listPath.indexOf('/root/.dsh-run') === 0 || listPath.indexOf('/data/dsh-workspace') === 0;
       if (!ok) return send(403, { error: 'path not allowed' });
       try { return send(200, { path: listPath, entries: fs.readdirSync(listPath) }); }
       catch (e) { return send(200, { path: listPath, error: e.message }); }
@@ -615,6 +648,8 @@ fi
 # 清掉历史版本在 HOME=/ 时留下的游离配置目录（真正的数据在 /root/.dsh）
 if [ -d "$ROOTFS/.dsh" ]; then rm -rf "$ROOTFS/.dsh"; ok "已清理 /.dsh 残留"; fi
 ok "工作区目录 /data/dsh-workspace 就绪"
+{ echo "== $WS =="; ls -la "$WS" 2>&1 | head -60; echo "== mounts =="; mount | grep -c dsh-workspace; } > "$TMP/dsh-ws.txt" 2>&1
+chmod 666 "$TMP/dsh-ws.txt" 2>/dev/null
 # 登记默认工作区：路径必须与会话日志头里的 cwd 一致（/data/dsh-workspace），
 # 否则 workspaceRegistry 会因身份不符卡在 pending，界面就是「选择一个工作区开始」。
 if crun /usr/bin/node -e 'const fs=require("fs"),crypto=require("crypto");const dir="/root/.dsh/storages";fs.mkdirSync(dir,{recursive:true});const f=dir+"/workspace.json";const P="/data/dsh-workspace";let j;try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch(e){j={}}j.unit=j.unit||{name:"workspace",version:2};j.global=j.global||{};j.tables=j.tables||{};j.tables.workspaces=j.tables.workspaces||{};j.global.initialized=true;j.global.workspaceIds=j.global.workspaceIds||[];j.global.archivedSessionIds=j.global.archivedSessionIds||[];j.global.pinnedSessionIds=j.global.pinnedSessionIds||[];const ws=j.tables.workspaces;let id=Object.keys(ws).find(function(k){return ws[k]&&ws[k].path===P});if(!id){id=Object.keys(ws).find(function(k){return ws[k]&&ws[k].path==="/workspace"})}if(id){ws[id].path=P;if(!ws[id].sessionIds)ws[id].sessionIds=[]}else{id=crypto.randomUUID();ws[id]={path:P,title:"dsh-workspace",sessionIds:[],createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()}}if(j.global.workspaceIds.indexOf(id)<0)j.global.workspaceIds.push(id);j.global.defaultWorkspaceId=id;fs.writeFileSync(f,JSON.stringify(j,null,2));console.log("WORKSPACE_READY "+P)' >/dev/null 2>&1; then
