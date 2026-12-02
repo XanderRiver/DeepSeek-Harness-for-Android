@@ -181,13 +181,18 @@ pwsh -File .\build.ps1
 
 ## 版本记录
 
-**2.0**（构建完成，实机验证中，尚未发布 Release）
+**2.0**（实机验证通过，已发布）
 - 安装器与启动器合并成单一 APK（`com.dsh.launcher`），一个图标
 - 去掉 Termux 依赖：Alpine minirootfs + chroot，安装/卸载全自动
+- rootfs 内置进 APK，安装不再依赖设备上有 curl / wget
+- 工作区固定为 `/data/dsh-workspace` 并自动登记为默认工作区，首次安装即建好
+- 从 1.0 迁移：凭据、会话、storages 自动搬运，会话目录名同步还原
 - 卸载重写：先 umount 再删目录，末尾做残留校验
-- 已安装时打开 app 直接进启动器，卸载入口移到启动器底部
-- 新增可选模块 `dsh-system`：目录级 overlayfs 改写 `/system`，开机自动重挂
+- 已安装时打开 app 直接进启动器，卸载入口移到启动器底部，另有「重新安装（修复）」
+- 安装/卸载均为两次确认对话框，取消即中止
 - 修「web 起了但 app 说未运行」：启动流程补拉控制服务，app 侧加降级路径
+- 修工作区自引用软链与挂载叠加（同一 bind 曾叠到 79 层）
+- 附带模块 `dsh-system`（目录级 overlayfs 改写 `/system`）仍在实验，未随本版发布
 
 
 **1.0** — 首个公开版本：安装器 + 启动器两个 APK，基于 Termux + dpkg。
