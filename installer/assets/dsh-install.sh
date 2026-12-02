@@ -330,6 +330,15 @@ LAUNCH=setsid
 command -v setsid >/dev/null 2>&1 || LAUNCH=
 $LAUNCH /usr/bin/node "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
+
+# 控制服务（启动器唯一通道 63616）：不在线就顺手拉起。
+# 已经在跑时绝不能重启它——从控制服务发起的 /start 会把正在处理请求的自己杀掉。
+if ! /usr/bin/node -e "const n=require('net');const s=n.connect(63616,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+    if [ -f /root/control.js ]; then
+        $LAUNCH /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
+    fi
+fi
+
 chmod 666 "$LOG" "$PIDF" 2>/dev/null
 
 i=0

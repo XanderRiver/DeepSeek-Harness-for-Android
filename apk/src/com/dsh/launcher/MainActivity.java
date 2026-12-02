@@ -259,7 +259,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 当前可用的 web 地址（含 token）；/url 拿不到就退回 /status。 */
+    /**
+     * 当前可用的 web 地址（含 token）；/url 拿不到就退回 /status。
+     * 控制服务离线但 63615 在监听时，退回不带 token 的裸地址——
+     * 会话 cookie 已存在时页面照样能用，总比「打不开」强。
+     */
     String readUrl() {
         String j = api("/url");
         String u = jsonStr(j, "url");
@@ -267,7 +271,9 @@ public class MainActivity extends Activity {
             j = api("/status");
             u = jsonStr(j, "url");
         }
-        return u.startsWith("http") ? u : "";
+        if (u.startsWith("http")) return u;
+        if (portOpen(DEFAULT_PORT)) return "http://127.0.0.1:" + DEFAULT_PORT + "/";
+        return "";
     }
 
     /** 控制服务是否在线。 */

@@ -111,8 +111,13 @@ final class RefreshTask implements Runnable {
     public void run() {
         int p = act.getPort();
         if (!act.controlOnline()) {
-            act.setStatus("⚠ 控制服务未运行\n端口 " + MainActivity.CTRL_PORT + " 无响应\n"
-                    + "请重装一次安装器，或执行：\nsh /data/local/dsh/bin/start-control.sh");
+            if (act.portOpen(p)) {
+                act.setStatus("● DSH 在运行（控制服务未启动）\n端口 " + p
+                        + "\n此时只能「打开界面」，无法启停\n恢复控制服务：\nsu -c 'sh /data/local/tmp/start-control.sh'");
+            } else {
+                act.setStatus("⚠ 控制服务未运行\n端口 " + MainActivity.CTRL_PORT + " 无响应\n"
+                        + "请重装一次安装器，或执行：\nsh /data/local/dsh/bin/start-control.sh");
+            }
             act.setLog("控制服务离线，无法读取 DSH 状态。");
             return;
         }

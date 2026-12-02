@@ -176,6 +176,9 @@ pwsh -File .\build.ps1
 7. **没有 pkill 也能停进程**
    遍历 `/proc/[0-9]*/cmdline` 找 `dsh/lib/bin.js` 与 `control.js` 再 `kill`，不依赖 procps。
 
+8. **启动器只认控制服务（63616），web（63615）在跑也一样显示未运行**
+   1.0 的 `dsh-start` / `dsh-web-boot.sh` 只拉 web，控制服务只有开机脚本会拉——所以任何「非开机」路径启动 DSH 后，app 都是「未运行」。现在 `dsh-web-boot.sh`（含 2.0 的 chroot `boot.sh`）在收尾时会探测 63616，不在线才补拉；**已在跑时绝不能重启它**，否则从控制服务发起的 `/start` 会把正在处理请求的自己杀掉。启动器另加了降级：控制服务离线但 63615 在监听时，仍可直接打开界面。
+
 ## 版本记录
 
 **2.0**（构建完成，实机验证中，尚未发布 Release）
@@ -184,6 +187,8 @@ pwsh -File .\build.ps1
 - 卸载重写：先 umount 再删目录，末尾做残留校验
 - 已安装时打开 app 直接进启动器，卸载入口移到启动器底部
 - 新增可选模块 `dsh-system`：目录级 overlayfs 改写 `/system`，开机自动重挂
+- 修「web 起了但 app 说未运行」：启动流程补拉控制服务，app 侧加降级路径
+
 
 **1.0** — 首个公开版本：安装器 + 启动器两个 APK，基于 Termux + dpkg。
 

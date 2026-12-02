@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# root 执行：启动 DSH web
+# 1.0 宿主脚本：启动 DSH web（63615）并确保控制服务（63616）在线。
+# 控制服务是启动器唯一通道；缺了它 app 永远显示「未运行」。
 T=/data/data/com.termux/files/usr
 export PREFIX=$T
 export HOME=/data/data/com.termux/files/home
@@ -18,7 +19,7 @@ LOG=$RUN/web.log
 PIDF=$RUN/web.pid
 
 mkdir -p "$RUN" /data/dsh-workspace
-chown -R 10406:10406 "$RUN" /data/dsh-workspace 2>/dev/null
+chown -R "$(stat -c %u /data/data/com.termux/files)":"$(stat -c %g /data/data/com.termux/files)" "$RUN" /data/dsh-workspace 2>/dev/null
 chmod 755 "$RUN"
 
 if [ -f "$PIDF" ]; then
@@ -38,10 +39,15 @@ setsid "$T/bin/node" --expose-internals \
   >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
 
+# 已在线就不动它，否则 /start 走到这里会把正在处理请求的自己杀掉。
+if ! netstat -tln 2>/dev/null | grep -q ':63616 '; then
+  [ -x /data/local/tmp/start-control.sh ] && sh /data/local/tmp/start-control.sh >/dev/null 2>&1
+fi
+
 chmod 666 "$LOG" "$PIDF" 2>/dev/null
 
 i=0
-while [ $i -lt 45 ]; do
+while [ $i -lt 60 ]; do
   if "$T/bin/node" -e "const n=require('net');const s=n.connect($PORT,'$HOST');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
     echo "READY"
     grep -o 'http://[^ ]*' "$LOG" | tail -1
