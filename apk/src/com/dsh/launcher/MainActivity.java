@@ -25,6 +25,9 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 public class MainActivity extends Activity {
 
     static final int DEFAULT_PORT = 63615;
@@ -190,9 +193,9 @@ public class MainActivity extends Activity {
     }
 
     /** 控制服务的共享 token，由安装脚本以 root 写进应用私有目录。 */
-    String ctlToken() {
+    static String ctlToken(Activity activity) {
         try {
-            java.io.File f = new java.io.File(getFilesDir(), "control.token");
+            java.io.File f = new java.io.File(activity.getFilesDir(), "control.token");
             if (!f.exists()) return "";
             java.io.BufferedReader r = new java.io.BufferedReader(
                     new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
@@ -206,16 +209,21 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 调本机 root 控制服务（127.0.0.1:63616），返回原始 JSON 文本。 */
     String api(String path) {
+        return api(this, path);
+    }
+
+    /** 调本机控制服务，启动和停止请求等待服务操作结束。 */
+    static String api(Activity activity, String path) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL("http://127.0.0.1:" + CTRL_PORT + path).openConnection();
             c.setConnectTimeout(4000);
-            c.setReadTimeout(150000);
+            c.setReadTimeout("/start".equals(path) || "/stop".equals(path) ? 90000 : 4000);
+            c.setInstanceFollowRedirects(false);
             c.setRequestMethod("GET");
             c.setUseCaches(false);
-            String tok = ctlToken();
+            String tok = ctlToken(activity);
             if (tok.length() > 0) c.setRequestProperty("X-DSH-Token", tok);
             int code = c.getResponseCode();
             InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
@@ -233,37 +241,30 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 从扁平 JSON 里取字符串字段（够用即可，不引第三方库）。 */
     static String jsonStr(String json, String key) {
-        if (json == null) return "";
-        String k = "\"" + key + "\":\"";
-        int i = json.indexOf(k);
-        if (i < 0) return "";
-        int s = i + k.length();
-        StringBuilder sb = new StringBuilder();
-        for (int p = s; p < json.length(); p++) {
-            char ch = json.charAt(p);
-            if (ch == '\\' && p + 1 < json.length()) {
-                char nx = json.charAt(p + 1);
-                if (nx == 'n') { sb.append('\n'); p++; continue; }
-                if (nx == 't') { sb.append('\t'); p++; continue; }
-                if (nx == '"' || nx == '\\') { sb.append(nx); p++; continue; }
-                sb.append(nx);
-                p++;
-                continue;
-            }
-            if (ch == '"') break;
-            sb.append(ch);
+        try {
+            return new JSONObject(json).optString(key, "");
+        } catch (JSONException e) {
+            return "";
         }
-        return sb.toString();
     }
 
-    static boolean jsonBool(String json, String key) {
-        if (json == null) return false;
-        String k = "\"" + key + "\":";
-        int i = json.indexOf(k);
-        if (i < 0) return false;
-        return json.startsWith("true", i + k.length());
+    static boolean jsonBool(String json, String key, boolean fallback) {
+        try {
+            return new JSONObject(json).optBoolean(key, fallback);
+        } catch (JSONException e) {
+            return fallback;
+        }
+    }
+
+    static String webBase() {
+        return "http://127.0.0.1:" + DEFAULT_PORT + "/";
+    }
+
+    static String urlFromResponse(String response) {
+        String url = jsonStr(response, "url");
+        if (url.isEmpty()) url = response.trim();
+        return url.startsWith(webBase()) ? url : "";
     }
 
     boolean portOpen(int p) {
@@ -284,15 +285,12 @@ public class MainActivity extends Activity {
      * 会话 cookie 已存在时页面照样能用，总比「打不开」强。
      */
     String readUrl() {
-        String j = api("/url");
-        String u = jsonStr(j, "url");
-        if (!u.startsWith("http")) {
-            j = api("/status");
-            u = jsonStr(j, "url");
-        }
-        if (u.startsWith("http")) return u;
-        if (portOpen(DEFAULT_PORT)) return "http://127.0.0.1:" + DEFAULT_PORT + "/";
-        return "";
+        String response = api("/url");
+        String url = urlFromResponse(response);
+        if (!url.isEmpty() || response.contains("unauthorized")) return url;
+        url = urlFromResponse(api("/status"));
+        if (!url.isEmpty()) return url;
+        return portOpen(DEFAULT_PORT) ? webBase() : "";
     }
 
     /** 控制服务是否在线。 */

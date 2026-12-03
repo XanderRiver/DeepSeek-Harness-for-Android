@@ -296,10 +296,21 @@ public class InstallerActivity extends Activity {
         }
 
         if (writeAsset("rootfs.tar.gz", ROOTFS_TARBALL)) {
-            appendLog("OK: 已释放内置 rootfs 包");
-            return true;
+            // 必须复核尺寸：旧版本 APK 内嵌的是 3.8MB 的 Alpine 包，
+            // 写出去后脚本会把它当 Ubuntu 解压，最终在 musl 上 SIGSEGV。
+            String after = runSu("stat -c %s '" + ROOTFS_TARBALL + "' 2>/dev/null");
+            try {
+                if (Long.parseLong(after.trim()) > 20000000L) {
+                    appendLog("OK: 已释放内置 rootfs 包");
+                    return true;
+                }
+                appendLog("WARN: 内置 rootfs 尺寸异常（" + after.trim() + "B），改走联网下载");
+            } catch (Exception ignored) {
+                appendLog("WARN: 无法复核内置 rootfs 尺寸，改走联网下载");
+            }
+        } else {
+            appendLog("WARN: 内置 rootfs 释放失败，改为联网下载");
         }
-        appendLog("WARN: 内置 rootfs 释放失败，改为联网下载");
 
         File tmp = new File(getCacheDir(), "ubuntu-rootfs.tar.gz");
         for (String url : ROOTFS_URLS) {

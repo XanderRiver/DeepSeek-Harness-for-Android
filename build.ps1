@@ -1,7 +1,7 @@
-ï»¿# DeepSeek Harness for Android â€” æ—  Gradle æ„å»ºè„šæœ¬
-# ç”¨æ³•:  pwsh -File .\build.ps1
-# ä¾èµ–:  JDK 8+ (éœ€ javac/jar/keytool)ã€Android build-tools (aapt2/d8/zipalign/apksigner)ã€android.jar
-# è·¯å¾„å¯é€šè¿‡ç¯å¢ƒå˜é‡è¦†ç›–: ANDROID_BUILD_TOOLS / ANDROID_JAR / JAVA_HOME / ANDROID_HOME
+# DeepSeek Harness for Android ¡ª ÎŞ Gradle ¹¹½¨½Å±¾
+# ÓÃ·¨:  pwsh -File .\build.ps1
+# ÒÀÀµ:  JDK 8+ (Ğè javac/jar/keytool)¡¢Android build-tools (aapt2/d8/zipalign/apksigner)¡¢android.jar
+# Â·¾¶¿ÉÍ¨¹ı»·¾³±äÁ¿¸²¸Ç: ANDROID_BUILD_TOOLS / ANDROID_JAR / JAVA_HOME / ANDROID_HOME
 
 $ErrorActionPreference = "Continue"
 
@@ -18,7 +18,7 @@ function Resolve-BuildTools {
             Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending | Select-Object -First 1
         if ($cand -and (Test-Path "$($cand.FullName)\aapt2.exe")) { return $cand.FullName }
     }
-    throw "æ‰¾ä¸åˆ° Android build-toolsã€‚è®¾ç½® ANDROID_BUILD_TOOLS æŒ‡å‘å« aapt2.exe çš„ç›®å½•ã€‚"
+    throw "ÕÒ²»µ½ Android build-tools¡£ÉèÖÃ ANDROID_BUILD_TOOLS Ö¸Ïòº¬ aapt2.exe µÄÄ¿Â¼¡£"
 }
 
 function Resolve-AndroidJar {
@@ -30,7 +30,7 @@ function Resolve-AndroidJar {
             Sort-Object Name -Descending | Select-Object -First 1
         if ($cand -and (Test-Path "$($cand.FullName)\android.jar")) { return "$($cand.FullName)\android.jar" }
     }
-    throw "æ‰¾ä¸åˆ° android.jarã€‚è®¾ç½® ANDROID_JAR æŒ‡å‘å®ƒã€‚"
+    throw "ÕÒ²»µ½ android.jar¡£ÉèÖÃ ANDROID_JAR Ö¸ÏòËü¡£"
 }
 
 function Resolve-JavaHome {
@@ -40,7 +40,7 @@ function Resolve-JavaHome {
     }
     $javac = Get-Command javac.exe -ErrorAction SilentlyContinue
     if ($javac) { return (Split-Path (Split-Path $javac.Source -Parent) -Parent) }
-    throw "æ‰¾ä¸åˆ° JDKã€‚è®¾ç½® JAVA_HOMEã€‚"
+    throw "ÕÒ²»µ½ JDK¡£ÉèÖÃ JAVA_HOME¡£"
 }
 
 $bt = Resolve-BuildTools
@@ -171,10 +171,12 @@ $src = @(
     "$apkDir\src\com\dsh\launcher\WebActivity.java"
 )
 
-Build-Apk -Name "dsh-android" -Manifest "$apkDir\AndroidManifest.xml" -Sources $src -AssetsDir "$root\installer\assets" -Artifact "DSH-2.0.apk"
+$vm = [regex]::Match((Get-Content "$apkDir\AndroidManifest.xml" -Raw), 'android:versionName="([^"]+)"')
+$ver = if ($vm.Success) { $vm.Groups[1].Value } else { "0.0" }
+Build-Apk -Name "dsh-android" -Manifest "$apkDir\AndroidManifest.xml" -Sources $src -AssetsDir "$root\installer\assets" -Artifact "DSH-$ver.apk"
 
 Write-Host ""
-Write-Host "=== äº§ç‰© ===" -ForegroundColor Yellow
+Write-Host "=== ²úÎï ===" -ForegroundColor Yellow
 Get-ChildItem "$out\*.apk" | ForEach-Object { Write-Host "  $($_.Name)  $($_.Length) bytes" }
 
 function Build-Module {
@@ -209,5 +211,5 @@ function Build-Module {
 }
 
 if (Test-Path "$root\module\module.prop") {
-    Build-Module -Source "$root\module" -Artifact "DSH-System-2.0.zip"
+    Build-Module -Source "$root\module" -Artifact "DSH-System-$ver.zip"
 }

@@ -20,7 +20,10 @@ mkdir -p "$TMP" "$DH" 2>/dev/null
 step() { echo "▶ $1"; }
 ok()   { echo "✓ $1"; }
 warn() { echo "⚠ $1" >&2; }
-die()  { echo "✗ $1" >&2; echo "__DSH_DONE__ 1" >&2; exit 1; }
+die()  { echo "✗ $1"; echo "__DSH_DONE__ 1"; exit 1; }
+
+# stderr 写入 trace，安装器从 stdout 读取终止状态。
+trap 'rc=$?; echo "✗ 意外退出 rc=$rc — 详见 /data/local/tmp/dsh-install.trace 末尾"; echo "__DSH_DONE__ 1"' ERR
 
 # 自清理：同名脚本已存在进程则杀掉（避免双重执行）
 running=0
@@ -57,29 +60,26 @@ crun() {
         HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 "$@"
 }
 
-# 挂载工作区：先清自引用软链和历史叠加挂载
+# 挂载工作区：清自引用软链，复用现有挂载
 mount_ws() {
     local ws_link="$ROOTFS/data/dsh-workspace"
     [ -L "$ws_link" ] && { rm -f "$ws_link" 2>/dev/null; }
-    local c=0
-    while mountpoint -q "$ws_link" 2>/dev/null; do
-        umount "$ws_link" 2>/dev/null || break
-        c=$((c+1))
-        [ $c -gt 300 ] && die "cannot umount stacked workspace (tried 300x)"
-    done
     mkdir -p "$WS" "$ws_link" 2>/dev/null
-    mount --bind "$WS" "$ws_link" || die "failed to mount workspace"
+    mountpoint -q "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || die "failed to mount workspace"
     ok "workspace mounted: $WS → $ws_link"
 }
 
 # 挂载所有必要的文件系统
 mount_all() {
-    mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc"
-    mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev"
-    mountpoint -q "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm"
-    mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys"
-    mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root"
-    [ -d "$SYS_MOD/opt" ] && { mountpoint -q "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt"; }
+    # Ubuntu base 包里 dev/ 是空的（没有 shm），Alpine 才有 —— 先建目录再挂
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/dev/shm" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" 2>/dev/null || true
+    # 每个 mount 都带 || warn：脚本是 set -e，任何一个挂载失败都会静默退出
+    mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null || warn "mount proc failed"
+    mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null || warn "mount /dev failed"
+    mountpoint -q "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm" 2>/dev/null || warn "mount dev/shm failed"
+    mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null || warn "mount /sys failed"
+    mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null || warn "mount home failed"
+    [ -d "$SYS_MOD/opt" ] && { mountpoint -q "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt" 2>/dev/null || warn "mount opt failed"; }
     mount_ws
     ok "all mounts completed"
 }
@@ -96,17 +96,51 @@ write_resolv() {
     ok "DNS configured: $dns, 119.29.29.29"
 }
 
+# 只认 Ubuntu(glibc)：Alpine(musl) 也有 /etc/os-release，
+# 早先「有 os-release 就算 Debian/Ubuntu」的判定会让旧的 Alpine rootfs 蒙混过关，
+# 结果在 musl 上跑 node 22 直接 SIGSEGV。这里改成必须 ID=ubuntu。
+is_ubuntu_rootfs() {
+    [ -x "$ROOTFS/bin/sh" ] || return 1
+    grep -qi '^ID=ubuntu' "$ROOTFS/etc/os-release" 2>/dev/null
+}
+
+# 摘掉挂在 $ROOTFS 下的一切（含 build 时挂的 rootfs/data/dsh-workspace）
+detach_rootfs() {
+    local d
+    for d in $(awk -v r="$ROOTFS/" 'index($2, r) == 1 {print $2}' /proc/mounts 2>/dev/null | sort -r); do
+        umount -l "$d" 2>/dev/null || umount "$d" 2>/dev/null
+    done
+}
+
+DSH_BIN="$ROOTFS/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+install_runtime() {
 # 检查或准备 rootfs
-if [ -x "$ROOTFS/bin/sh" ] && [ -f "$ROOTFS/etc/debian_version" -o -f "$ROOTFS/etc/os-release" ]; then
-    step "rootfs exists (Debian/Ubuntu), skipping extract"
+if is_ubuntu_rootfs; then
+    step "rootfs exists (Ubuntu), skipping extract"
 else
-    step "extracting Ubuntu rootfs..."
     SRC="$TMP/ubuntu-rootfs.tar.gz"
     [ -f "$SRC" ] || die "rootfs not found at $SRC (App should pre-download)"
-    
-    rm -rf "$ROOTFS" 2>/dev/null
+    SZB=$(wc -c < "$SRC" 2>/dev/null || echo 0)
+    [ "$SZB" -gt 20000000 ] || die "rootfs tarball too small (${SZB}B) — 不是 Ubuntu base 包，请重新下载"
+
+    if [ -x "$ROOTFS/bin/sh" ] || [ -d "$ROOTFS/etc" ]; then
+        step "existing rootfs is not Ubuntu — detaching old rootfs"
+        detach_rootfs
+        # 还有残留挂载就只改名隔离，绝不 rm（rm 会顺着 bind 删到 home）
+        if awk -v r="$ROOTFS/" 'index($2, r) == 1 {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+            OLD="$ROOTFS.broken.$(date +%s)"
+            mv "$ROOTFS" "$OLD" 2>/dev/null || die "cannot isolate old rootfs"
+            warn "仍有挂载残留，已改名隔离：$OLD"
+        else
+            OLD="$ROOTFS.old.$(date +%s)"
+            mv "$ROOTFS" "$OLD" 2>/dev/null || die "cannot move old rootfs"
+            ( rm -rf "$OLD" >/dev/null 2>&1 & )
+            ok "旧 rootfs 已隔离为 $(basename "$OLD")，后台清理中"
+        fi
+    fi
+
+    step "extracting Ubuntu rootfs..."
     mkdir -p "$ROOTFS" 2>/dev/null || die "cannot create $ROOTFS"
-    
     # 解压 (gzip)
     tar -xzf "$SRC" -C "$ROOTFS" || die "failed to extract rootfs"
     ok "Ubuntu rootfs extracted"
@@ -171,9 +205,18 @@ else
     die "DSH installation failed"
 fi
 
-DSH_BIN="$ROOTFS/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
 [ -f "$DSH_BIN" ] || die "DSH not found at $DSH_BIN"
 ok "DSH binaries present"
+}
+
+if [ "${1:-}" = "--repair" ]; then
+    is_ubuntu_rootfs && [ -x "$ROOTFS/usr/bin/node" ] && [ -f "$DSH_BIN" ] \
+        || die "no working Ubuntu DSH installation to repair"
+    step "repairing installed DSH services"
+    mount_all
+else
+    install_runtime
+fi
 
 # Data migration (from Termux 1.0 if exists)
 OLD_DSH=/data/data/com.termux/files/home/.dsh
@@ -213,20 +256,38 @@ fi
 # Cordis config patch
 mkdir -p "$DHOME/.dsh/profiles/web" 2>/dev/null
 CCONF="$DHOME/.dsh/profiles/web/cordis.patch.yml"
-if [ ! -f "$CCONF" ]; then
+# DSH 要求这个文件是「顶层 YAML 数组」（每个元素是一个 patch 条目）。
+# 旧版这里写的是 mapping（packages: 开头），DSH 启动直接报
+# "must be a top-level YAML array of loader patch entries" 并退出。
+# 所以：文件不存在，或者首行不是数组/条目，就重写。
+if [ ! -f "$CCONF" ] || ! awk '!/^[[:space:]]*(#|$)/ && !/^---[[:space:]]*$/ { exit !/^[[:space:]]*(-[[:space:]]|\[)/ }' "$CCONF"; then
+    if [ -f "$CCONF" ]; then
+        BACKUP=$(mktemp "$CCONF.bak.XXXXXX") && cp "$CCONF" "$BACKUP" || die "could not back up the existing profile patch"
+    fi
     cat > "$CCONF" <<'CORDIS'
-packages:
-  '@deepseek-ai/dsh-presets':
-    filePolicy: danger-full-access
-    sandboxPolicy: danger-full-access
-  '@deepseek-ai/dsh-tools':
-    approval:
-      policy: never
-    filePolicy: danger-full-access
-    sandboxPolicy: danger-full-access
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: danger-full-access
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: low
 CORDIS
     chmod 600 "$CCONF"
-    ok "cordis.patch.yml created"
+    ok "cordis.patch.yml created (array form)"
 fi
 
 chown -R 0:0 "$DHOME/.dsh" 2>/dev/null
@@ -266,9 +327,8 @@ mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root"
 # Workspace mount (清自引用后挂载)
 ws_link="$ROOTFS/data/dsh-workspace"
 [ -L "$ws_link" ] && rm -f "$ws_link" 2>/dev/null
-c=0; while mountpoint -q "$ws_link" 2>/dev/null; do umount "$ws_link" 2>/dev/null || break; c=$((c+1)); [ $c -gt 300 ] && exit 1; done
 mkdir -p "$WS" "$ws_link" 2>/dev/null
-mount --bind "$WS" "$ws_link" || exit 1
+mountpoint -q "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || exit 1
 
 # DNS
 primary=$(awk '$2=="00000000"{print $1; exit}' /proc/net/route 2>/dev/null)
@@ -279,6 +339,7 @@ echo "nameserver $dns" > "$ROOTFS/etc/resolv.conf"
 echo "nameserver 119.29.29.29" >> "$ROOTFS/etc/resolv.conf"
 
 mkdir -p "$RUN" 2>/dev/null
+[ "${1:-}" != "--mount-only" ] || exit 0
 crun /bin/sh /root/boot.sh "$@"
 HOSTBOOT
 
@@ -305,47 +366,81 @@ ROOTFS=$DH/rootfs
 RUN=$DHOME/.dsh-run
 mkdir -p "$RUN" 2>/dev/null
 
-# Kill existing control
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
-        *"control.js"*) kill "${p#/proc/}" 2>/dev/null ;;
-    esac
-done
+# Restart calls from the installer and watchdog must not rotate the token concurrently.
+umask 077
+exec 9>"$RUN/control.lock" || exit 1
+flock -x 9 9>&9 || exit 1
 
-# Generate random 32-char token
-CTOK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
-echo -n "$CTOK" > "$RUN/control.token"
-chmod 600 "$RUN/control.token"
-mkdir -p /data/data/com.dsh.launcher/files 2>/dev/null
-echo -n "$CTOK" > /data/data/com.dsh.launcher/files/control.token 2>/dev/null
-chmod 600 /data/data/com.dsh.launcher/files/control.token 2>/dev/null
-echo -n "$CTOK" > /data/local/tmp/dsh-token.txt
-chmod 644 /data/local/tmp/dsh-token.txt
+control_ok() {
+    [ -s "$RUN/control.token" ] && [ -s "$RUN/control.ready" ] || return 1
+    ready_pid=$(cat "$RUN/control.ready")
+    case "$ready_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$ready_pid" 2>/dev/null || return 1
+    [ "$(tr '\0' '\n' < "/proc/$ready_pid/cmdline" 2>/dev/null | sed -n '2p')" = /root/control.js ]
+}
 
 CH=""
 command -v chroot >/dev/null 2>&1 && CH="chroot"
 [ -n "$CH" ] || { [ -x /data/adb/ksu/bin/busybox ] && CH="/data/adb/ksu/bin/busybox chroot"; }
+[ -n "$CH" ] || { [ -x /data/adb/magisk/busybox ] && CH="/data/adb/magisk/busybox chroot"; }
 [ -n "$CH" ] || exit 1
 
-# Set oom_score_adj for control.js
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
-        *"control.js"*) echo -1000 > "$p/oom_score_adj" 2>/dev/null ;;
-    esac
+publish_token() {
+    app_dir=/data/user/0/com.dsh.launcher
+    [ -d "$app_dir" ] || return 1
+    mkdir -p "$app_dir/files" || return 1
+    owner=$(stat -c '%u:%g' "$app_dir") || return 1
+    chown "$owner" "$app_dir/files" && chmod 700 "$app_dir/files" || return 1
+    token_tmp=$(mktemp "$app_dir/files/.control.token.XXXXXX") || return 1
+    if cat "$RUN/control.token" > "$token_tmp" && chown "$owner" "$token_tmp" \
+        && mv -f "$token_tmp" "$app_dir/files/control.token" \
+        && restorecon -R "$app_dir/files"; then
+        rm -f /data/local/tmp/dsh-token.txt
+        return 0
+    fi
+    rm -f "$token_tmp"
+    return 1
+}
+
+if [ "${1:-}" != "--restart" ] && control_ok; then
+    publish_token
+    exit $?
+fi
+
+for pid in $(pidof node); do
+    [ -r "/proc/$pid/cmdline" ] || continue
+    arg1=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '2p')
+    [ "$arg1" = /root/control.js ] && kill "$pid" 2>/dev/null
 done
 
+rm -f "$RUN/control.ready" || exit 1
+CTOK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+[ "${#CTOK}" -eq 32 ] || exit 1
+printf '%s' "$CTOK" > "$RUN/control.token" && chmod 600 "$RUN/control.token" || exit 1
+publish_token || exit 1
+
+chmod 600 "$RUN/control.log" 2>/dev/null
 setsid $CH "$ROOTFS" /usr/bin/env -i \
-    HOME=/root \
-    DSH_HOME=/root/.dsh \
-    DSH_CTL_TOKEN=$CTOK \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    LANG=C.UTF-8 \
-    /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
-echo $! > "$RUN/control.pid"
-chmod 666 "$RUN/control.log" "$RUN/control.pid" 2>/dev/null
-echo "CONTROL_STARTED"
+    HOME=/root DSH_HOME=/root/.dsh \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+    /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null 9>&- &
+control_pid=$!
+echo "$control_pid" > "$RUN/control.pid"
+echo -1000 > "/proc/$control_pid/oom_score_adj" 2>/dev/null
+deadline=$(($(date +%s) + 30))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    if control_ok; then
+        echo "CONTROL_STARTED"
+        exit 0
+    fi
+    kill -0 "$control_pid" 2>/dev/null || break
+    sleep 1
+done
+if control_ok; then
+    echo "CONTROL_STARTED"
+    exit 0
+fi
+exit 1
 HOSTCTL
 
 # watchdog.sh
@@ -359,64 +454,69 @@ mkdir -p "$RUN" 2>/dev/null
 
 alive() {
     if [ -x /system/bin/nc ]; then
-        echo -n '' | /system/bin/nc -w 3 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
+        /system/bin/nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
     fi
     netstat -tln 2>/dev/null | grep 'LISTEN' | grep -q ":$1 " && return 0
     return 1
 }
 
-api_ok() {
-    CH=""
-    command -v chroot >/dev/null 2>&1 && CH="chroot"
-    [ -n "$CH" ] || { [ -x /data/adb/ksu/bin/busybox ] && CH="/data/adb/ksu/bin/busybox chroot"; }
-    [ -n "$CH" ] || return 0
-    $CH "$DH/rootfs" /usr/bin/node -e "fetch('http://127.0.0.1:63615/api').then(r=>process.exit(r.status===404?1:0)).catch(()=>process.exit(1))" >/dev/null 2>&1
-}
+# Back off independently if either service repeatedly dies between checks.
+control_delay=30
+control_next=0
+web_delay=30
+web_next=0
 
 while :; do
     sleep 30
-    if [ -f "$RUN/hold" ]; then
-        NOW=$(date +%s 2>/dev/null || echo 0)
-        HOLD=$(cat "$RUN/hold" 2>/dev/null || echo 0)
-        if [ "$NOW" -gt 0 ] 2>/dev/null && [ "$HOLD" -gt 0 ] 2>/dev/null; then
-            [ $((NOW - HOLD)) -lt 300 ] && continue
-        else
-            continue
-        fi
-        rm -f "$RUN/hold" 2>/dev/null
-    fi
-    tail -c 8000 "$RUN/web.log" > /data/local/tmp/dsh-web.log 2>/dev/null
-    chmod 666 /data/local/tmp/dsh-web.log 2>/dev/null
-    if ! alive 63615 || ! api_ok; then
-        echo "[$(date)] web down, restarting" >> "$RUN/watchdog.log" 2>&1
-        sh "$BIN/boot.sh" >> "$RUN/watchdog.log" 2>&1
-    fi
-    if ! alive 63616; then
-        echo "[$(date)] control down, restarting" >> "$RUN/watchdog.log" 2>&1
+    now=$(date +%s)
+    if alive 63616; then
+        [ "$now" -ge "$control_next" ] && control_delay=30
+    elif [ "$now" -ge "$control_next" ]; then
+        echo "[$(date)] control down, restarting" >> "$RUN/watchdog.log"
         sh "$BIN/start-control.sh" >> "$RUN/watchdog.log" 2>&1
+        control_next=$(($(date +%s) + control_delay))
+        [ "$control_delay" -ge 240 ] || control_delay=$((control_delay * 2))
+    fi
+    if [ -f "$RUN/hold" ]; then
+        web_delay=30
+        web_next=0
+    elif alive 63615; then
+        [ "$now" -ge "$web_next" ] && web_delay=30
+    elif [ "$now" -ge "$web_next" ]; then
+        echo "[$(date)] web down, restarting" >> "$RUN/watchdog.log"
+        sh "$BIN/boot.sh" >> "$RUN/watchdog.log" 2>&1
+        web_next=$(($(date +%s) + web_delay))
+        [ "$web_delay" -ge 240 ] || web_delay=$((web_delay * 2))
     fi
 done
 HOSTDOG
+
+# ensure-control.sh (called when the launcher opens after an Android reboot)
+cat > "$BIN/ensure-control.sh" <<'HOSTENSURE'
+#!/system/bin/sh
+BIN=/data/local/dsh/bin
+sh "$BIN/boot.sh" --mount-only || exit 1
+sh "$BIN/start-control.sh" || exit 1
+sh "$BIN/start-watchdog.sh"
+HOSTENSURE
 
 # start-watchdog.sh
 cat > "$BIN/start-watchdog.sh" <<'HOSTDOGSTART'
 #!/system/bin/sh
 BIN=/data/local/dsh/bin
-running=0
-for c in /proc/[0-9]*/cmdline; do
-    [ -r "$c" ] || continue
-    case "$(tr '\0' ' ' < "$c" 2>/dev/null)" in
-        *"bin/watchdog.sh "*) running=1; break ;;
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
+        "sh $BIN/watchdog.sh "|"/system/bin/sh $BIN/watchdog.sh ")
+            [ "${1:-}" = "--restart" ] || exit 0
+            kill "${p#/proc/}" 2>/dev/null ;;
     esac
 done
-if [ "$running" = "1" ]; then
-    exit 0
-fi
 setsid sh "$BIN/watchdog.sh" >/dev/null 2>&1 < /dev/null &
 echo "WATCHDOG_STARTED"
 HOSTDOGSTART
 
-chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh" "$BIN/watchdog.sh" "$BIN/start-watchdog.sh"
+chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh" "$BIN/ensure-control.sh" "$BIN/watchdog.sh" "$BIN/start-watchdog.sh"
 
 # ==== Chroot-inner scripts ====
 
@@ -439,87 +539,59 @@ if [ -x /opt/dsh-system/bin/dsh-sys-client ]; then
 fi
 export PATH="$HOME/.dsh-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# Kill old web process
-if [ -f "$PIDF" ]; then
-    OLD=$(cat "$PIDF" 2>/dev/null)
-    [ -n "$OLD" ] && kill "$OLD" 2>/dev/null
-fi
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js'; then
-        kill "${p#/proc/}" 2>/dev/null
-    fi
-done
-sleep 1
+web_listening() {
+    /usr/bin/node -e "const s=require('net').connect(Number(process.argv[1]),process.argv[2]);s.setTimeout(1000);s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));s.on('timeout',()=>process.exit(1));" "$PORT" "$HOST"
+}
 
-[ -f "$LOG" ] || : > "$LOG"
-echo "=== boot $(date) ===" >> "$LOG"
+umask 077
+exec 9>"$RUN/web.lock" || exit 1
+flock -x 9 9>&9 || exit 1
+[ ! -f "$RUN/hold" ] || exit 1
+web_listening && exit 0
+
 cd /data/dsh-workspace || exit 1
-LAUNCH=setsid
-command -v setsid >/dev/null 2>&1 || LAUNCH=
+chmod 600 "$LOG" "$PIDF" 2>/dev/null
+printf '=== boot %s ===\n' "$(date)" > "$LOG" || exit 1
+setsid /usr/bin/node --max-old-space-size=768 "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null 9>&- &
+web_pid=$!
+printf '%s\n' "$web_pid" > "$PIDF"
+echo -1000 > "/proc/$web_pid/oom_score_adj" 2>/dev/null
 
-# Launch DSH (no --expose-internals, no --require netguard with glibc)
-$LAUNCH /bin/sh -c "/usr/bin/node --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'; tail -c 8000 '$LOG' > /data/local/tmp/dsh-web.log 2>/dev/null; chmod 666 /data/local/tmp/dsh-web.log 2>/dev/null" >> "$LOG" 2>&1 < /dev/null &
-echo $! > "$PIDF"
-
-# OOM protection
-sleep 1
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js' && echo -1000 > "$p/oom_score_adj" 2>/dev/null
-done
-
-# Start control.js if not running
-if ! /usr/bin/node -e "const n=require('net');const s=n.connect(63616,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
-    if [ -f /root/control.js ]; then
-        $LAUNCH /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
+for i in $(seq 1 60); do
+    kill -0 "$web_pid" 2>/dev/null || break
+    if [ -f "$RUN/hold" ]; then
+        kill "$web_pid" 2>/dev/null
+        break
     fi
-fi
-sleep 1
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'control\.js' && echo -1000 > "$p/oom_score_adj" 2>/dev/null
-done
-
-chmod 666 "$LOG" "$PIDF" 2>/dev/null
-
-# Wait for web to be ready (60x1s)
-i=0
-while [ $i -lt 60 ]; do
-    if /usr/bin/node -e "const n=require('net');const s=n.connect($PORT,'$HOST');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
-        api_ok() {
-            /usr/bin/node -e "fetch('http://127.0.0.1:$PORT/api').then(r=>process.exit(r.status===404?1:0)).catch(()=>process.exit(1))" 2>/dev/null
-        }
-        api_ok
-        A=$?
-        if [ $A -eq 0 ]; then
-            echo "READY"
-            exit 0
-        else
-            echo "API not mounted (got 404), restarting..." >&2
-            for p in /proc/[0-9]*; do
-                [ -r "$p/cmdline" ] || continue
-                tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js' && kill "${p#/proc/}" 2>/dev/null
-            done
-            exec "$0" "$@"
-        fi
+    if grep -q '^dsh web: http' "$LOG" && web_listening; then
+        echo "READY"
+        exit 0
     fi
     sleep 1
-    i=$((i+1))
 done
-echo "TIMEOUT" >&2
+echo "Web service did not become ready" >&2
 exit 1
 INBOOT
 
 # stop.sh (chroot-inner)
 cat > "$DHOME/stop.sh" <<'INSTOP'
 #!/bin/sh
-for p in /proc/[0-9]*; do
-    [ -r "$p/cmdline" ] || continue
-    case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in
-        *"dsh/lib/bin.js"*|*"control.js"*) kill "${p#/proc/}" 2>/dev/null ;;
+RUN=/root/.dsh-run
+umask 077
+: > "$RUN/hold" || exit 1
+for pid in $(pidof node); do
+    [ -r "/proc/$pid/cmdline" ] || continue
+    case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+        "/usr/bin/node --max-old-space-size=768 /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web "*|\
+        "node --max-old-space-size=768 /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web "*)
+            kill "$pid" 2>/dev/null ;;
     esac
 done
+for i in $(seq 1 10); do
+    /usr/bin/node -e "const s=require('net').connect(63615,'127.0.0.1');s.setTimeout(1000);s.on('error',()=>process.exit(0));s.on('connect',()=>process.exit(1));s.on('timeout',()=>process.exit(1));" && exit 0
+    sleep 1
+done
+exit 1
 INSTOP
 
 chmod 755 "$DHOME/boot.sh" "$DHOME/stop.sh"
@@ -527,147 +599,125 @@ chmod 755 "$DHOME/boot.sh" "$DHOME/stop.sh"
 # ==== control.js (Node.js HTTP service on 63616) ====
 
 cat > "$DHOME/control.js" <<'CONTROLJS'
-// Control service: Android app → 63616 → chroot commands
-const http = require('http');
-const { execFile } = require('child_process');
-const fs = require('fs');
-const path = require('path');
+const http = require('node:http');
+const net = require('node:net');
+const { execFile } = require('node:child_process');
+const fs = require('node:fs/promises');
+const { promisify } = require('node:util');
 
-const TOKEN = process.env.DSH_CTL_TOKEN || '';
-if (!TOKEN) { console.error('no DSH_CTL_TOKEN'); process.exit(1); }
+const BASE = 'http://127.0.0.1:63615/';
+const RUN = '/root/.dsh-run';
+const runScript = promisify(execFile);
+let changing = false;
 
-const HOME = '/root';
-const RUN = `${HOME}/.dsh-run`;
-const BIN = '/data/local/dsh/bin';
-
-function auth(req,res){
-    const t = req.headers['x-dsh-token'];
-    if(t!==TOKEN){res.writeHead(401);res.end('unauthorized');return false;}
-    return true;
+async function webLog() {
+    try {
+        return await fs.readFile(`${RUN}/web.log`, 'utf8');
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        return '';
+    }
 }
 
-let restarting = false;
-let lastRestart = 0;
-
-function supervise(){
-    if(restarting)return;
-    const now = Date.now();
-    if(now - lastRestart < 45000)return;
-    
-    const nc = '/system/bin/nc';
-    if(!fs.existsSync(nc)){
-        execFile('/usr/bin/node',['-e',"const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));"],{},(e)=>{
-            if(e){
-                console.log('[supervise] web down, restarting...');
-                restarting=true;
-                lastRestart=Date.now();
-                execFile('/bin/sh',[`${HOME}/boot.sh`],{env:{HOME,PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}},()=>{
-                    setTimeout(()=>restarting=false,45000);
-                });
-            }
-        });
-        return;
-    }
-    
-    execFile(nc,['-w','3','127.0.0.1','63615'],{},(e)=>{
-        if(e){
-            console.log('[supervise] web down (nc failed), restarting...');
-            restarting=true;
-            lastRestart=Date.now();
-            execFile('/bin/sh',[`${HOME}/boot.sh`],{env:{HOME,PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}},()=>{
-                setTimeout(()=>restarting=false,45000);
-            });
-        }
+function webListening() {
+    return new Promise(resolve => {
+        const socket = net.connect(63615, '127.0.0.1');
+        const finish = running => { socket.destroy(); resolve(running); };
+        socket.once('connect', () => finish(true));
+        socket.once('error', () => finish(false));
+        socket.setTimeout(1000, () => finish(false));
     });
 }
 
-setInterval(supervise, 20000);
+async function webStatus() {
+    const running = await webListening();
+    if (!running) return { running, url: '' };
+    const log = await webLog();
+    const prefix = `dsh web: ${BASE}`;
+    const line = log.split('\n').findLast(entry => entry.startsWith(prefix));
+    return { running, url: line ? line.slice('dsh web: '.length).trim() : '' };
+}
 
-const server = http.createServer((req,res)=>{
-    const u = req.url || '/';
-    if(u==='/status'){
-        if(!auth(req,res))return;
-        res.writeHead(200,{'Content-Type':'text/plain'});
-        res.end('OK');
-        return;
-    }
-    if(u==='/start'){
-        if(!auth(req,res))return;
-        res.writeHead(200,{'Content-Type':'text/plain'});
-        res.end('starting');
-        setTimeout(()=>{
-            execFile('/bin/sh',[`${HOME}/boot.sh`],{env:{HOME,PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}});
-        },100);
-        return;
-    }
-    if(u==='/stop'){
-        if(!auth(req,res))return;
-        res.writeHead(200,{'Content-Type':'text/plain'});
-        res.end('stopping');
-        fs.writeFileSync(`${RUN}/hold`,String(Math.floor(Date.now()/1000)));
-        setTimeout(()=>{
-            execFile('/bin/sh',[`${HOME}/stop.sh`],{env:{HOME,PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}});
-        },100);
-        return;
-    }
-    if(u==='/url'){
-        if(!auth(req,res))return;
-        try{
-            const t = fs.readFileSync(`${RUN}/.auth-token`,'utf8').trim();
-            const url = `http://127.0.0.1:63615/?token=${encodeURIComponent(t)}`;
-            res.writeHead(200,{'Content-Type':'text/plain'});
-            res.end(url);
-        }catch(e){
-            res.writeHead(500);
-            res.end('token not found');
-        }
-        return;
-    }
-    if(u==='/log'){
-        if(!auth(req,res))return;
-        try{
-            const log = fs.readFileSync(`${RUN}/web.log`,'utf8');
-            const tail = log.slice(-8000);
-            res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});
-            res.end(tail);
-        }catch(e){
-            res.writeHead(500);
-            res.end('log not found');
-        }
-        return;
-    }
-    if(u.startsWith('/sh?f=')){
-        if(!auth(req,res))return;
-        const f = decodeURIComponent(u.slice(6));
-        if(!f.startsWith('/data/local/tmp/')){
-            res.writeHead(400);
-            res.end('only /data/local/tmp allowed');
-            return;
-        }
-        res.writeHead(200,{'Content-Type':'text/plain'});
-        res.end('executing');
-        setTimeout(()=>{
-            execFile('/bin/sh',['-c',`sh ${f}`],{timeout:90000,env:{HOME,PATH:'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}},(e,o,er)=>{
-                console.log('[sh]',f,e?'err:'+e:'ok',o||er||'');
-            });
-        },100);
-        return;
-    }
-    res.writeHead(404);
-    res.end('not found');
-});
+function json(res, code, body) {
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(body));
+}
 
-server.on('error',(e)=>console.error('[control]',e));
-server.listen(63616,'127.0.0.1',()=>console.log('[control] listening on 63616'));
+async function handle(req, res, token) {
+    if (req.headers['x-dsh-token'] !== token) {
+        json(res, 401, { error: 'unauthorized' });
+        return;
+    }
+    if (req.url === '/status' || req.url === '/url') {
+        json(res, 200, await webStatus());
+        return;
+    }
+    if (req.url === '/log') {
+        const log = (await webLog()).replace(/(\btoken=)[^&\s]+/g, '$1[redacted]');
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(log.slice(-8000));
+        return;
+    }
+    if (req.url !== '/start' && req.url !== '/stop') {
+        json(res, 404, { error: 'not found' });
+        return;
+    }
+    if (changing) {
+        json(res, 409, { error: 'service operation already in progress' });
+        return;
+    }
+    changing = true;
+    const starting = req.url === '/start';
+    try {
+        if (starting) await fs.rm(`${RUN}/hold`, { force: true });
+        await runScript('/bin/sh', [starting ? '/root/boot.sh' : '/root/stop.sh'], { timeout: 80000 });
+        const running = await webListening();
+        const ok = running === starting;
+        json(res, ok ? 200 : 503, { ok, running });
+    } catch (error) {
+        console.error('[control] service operation failed:', error.code || error.name);
+        json(res, 503, { error: starting ? 'Web startup failed' : 'Web shutdown failed' });
+    } finally {
+        changing = false;
+    }
+}
+
+async function main() {
+    const token = (await fs.readFile(`${RUN}/control.token`, 'utf8')).trim();
+    if (!/^[0-9a-f]{32}$/.test(token)) throw new Error('invalid control token');
+    const server = http.createServer((req, res) => {
+        handle(req, res, token).catch(error => {
+            console.error('[control] request failed:', error.code || error.name);
+            json(res, 500, { error: 'control service error' });
+        });
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(63616, '127.0.0.1', resolve);
+    });
+    try {
+        await fs.writeFile(`${RUN}/control.ready`, String(process.pid), { mode: 0o600 });
+    } catch (error) {
+        server.close();
+        throw error;
+    }
+    console.log('[control] listening on 63616');
+}
+
+main().catch(error => { console.error('[control]', error.message); process.exitCode = 1; });
 CONTROLJS
 
 chmod 644 "$DHOME/control.js"
 
 # ==== Finish ====
 
-ok "installation complete"
-sh "$BIN/start-control.sh" || die "control service start failed"
-sh "$BIN/start-watchdog.sh" || warn "watchdog start failed (non-fatal)"
+sh "$BIN/start-control.sh" --restart || die "control service start failed"
+rm -f /data/local/tmp/dsh-web.log
+chmod 600 "$RUN/web.log" 2>/dev/null || true
+rm -f "$RUN/hold"
+sh "$BIN/boot.sh" || die "web service start failed"
+sh "$BIN/start-watchdog.sh" --restart || warn "watchdog start failed (non-fatal)"
+ok "DSH services ready"
 
 echo "__DSH_DONE__ 0"
 exit 0

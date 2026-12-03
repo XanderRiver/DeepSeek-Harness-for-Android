@@ -10,7 +10,7 @@
 
 | APK | 包名 | 作用 |
 |---|---|---|
-| `DSH-3.0.apk` | `com.dsh.launcher` | 安装 + 启动器 + 内置 WebView，一个应用全包 |
+| `DSH-2.0.apk` | `com.dsh.launcher` | 安装 + 启动器 + 内置 WebView，一个应用全包 |
 
 一个图标，三种状态：
 
@@ -28,7 +28,7 @@
 
 ## 安装
 
-1. 安装 `DSH-3.0.apk`，打开。
+1. 安装 `DSH-2.0.apk`，打开。
 2. 首次会提示「未获得 root 权限」。点那行提示跳到 KernelSU / Magisk，给 **DSH** 授予 root。
 3. **从最近任务里划掉 DSH，再重新打开**（root 管理器只在进程启动时挂载 `su`）。
 4. 界面变成「安装」按钮 → 点击 → **两次确认** → 开始安装。
@@ -43,9 +43,10 @@
 - **启动** / **停止**：控制后台 DSH web 服务（默认 `127.0.0.1:63615`）
 - **打开界面**：内置 WebView 直接进对话页，支持登录弹窗
 - **复制链接**：把带 token 的地址复制出来，粘到别的浏览器
-- **卸载 DSH**：清掉 DSH 本体、配置、会话、工作区、chroot 环境与开机自启
+- **卸载 DSH**：打开管理页，选择「卸载」清除 DSH 本体、配置、会话和工作区
+- **重新安装（修复）**：在管理页重建控制服务并启动 Web，保留已有 Ubuntu 环境、登录状态、会话和工作区。已有 Ubuntu 版 DSH 的设备可以覆盖安装 APK 后使用此入口
 
-状态卡会显示服务是否在跑、端口、以及当前安装的 DSH 版本。
+状态卡显示服务状态和端口，管理页显示已安装的 DSH 版本。
 
 ## 设备上的布局
 
@@ -55,10 +56,9 @@
   home/                    bind 到 chroot 的 /root（DSH_HOME、启动脚本、控制服务）
   bin/                     boot.sh / stop.sh / start-control.sh
 /data/dsh-workspace/       bind 到 chroot 的 /data/dsh-workspace（工作区，/workspace 是软链）
-/data/adb/service.d/50-dsh.sh   开机自启（sleep 25 后拉起控制服务与 web）
 ```
 
-控制服务是宿主机上的一个小 node 进程，监听 `127.0.0.1:63616`，路由 `/ping` `/status` `/url` `/start` `/stop`，app 通过它驱动 chroot 里的 DSH。
+控制服务在 chroot 中监听 `127.0.0.1:63616`。应用使用私有目录中的凭据访问 `/status`、`/url`、`/start`、`/stop` 和 `/log`。重启 Android 后，打开启动器会恢复控制服务。停止 Web 后，控制服务继续接收启动请求。
 
 ## 可选模块：让 DSH 改写 /system（且开机不被还原）
 
@@ -147,7 +147,7 @@ $env:JAVA_HOME           = "C:\Program Files\Java\jdk-21.0.11"
 pwsh -File .\build.ps1
 ```
 
-产物落在 `dist/DSH-3.0.apk`。脚本依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
+产物落在 `dist/DSH-2.0.apk`。脚本依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
 
 改图标：把 256×256 PNG 放到 `tools/icon/exe/exe-256x256.png`，跑 `tools\gen-icons.ps1`。
 
@@ -176,10 +176,16 @@ pwsh -File .\build.ps1
 7. **没有 pkill 也能停进程**
    遍历 `/proc/[0-9]*/cmdline` 找 `dsh/lib/bin.js` 与 `control.js` 再 `kill`，不依赖 procps。
 
-8. **启动器只认控制服务（63616），web（63615）在跑也一样显示未运行**
-   1.0 的 `dsh-start` / `dsh-web-boot.sh` 只拉 web，控制服务只有开机脚本会拉——所以任何「非开机」路径启动 DSH 后，app 都是「未运行」。现在 `dsh-web-boot.sh`（含 2.0 的 chroot `boot.sh`）在收尾时会探测 63616，不在线才补拉；**已在跑时绝不能重启它**，否则从控制服务发起的 `/start` 会把正在处理请求的自己杀掉。启动器另加了降级：控制服务离线但 63615 在监听时，仍可直接打开界面。
+8. **Web 和控制服务独立运行**
+   控制服务监听 63616，Web 监听 63615。守护进程分别检查两个端口。用户主动停止 Web 时会写入暂停标记，下一次点「启动」时清除。Web 启动成功后，控制服务从启动日志读取当前登录链接。
 
 ## 版本记录
+
+**2.0**（修复版）
+
+- 修复 PGKM10 上控制服务凭据不匹配和旧进程残留造成的「控制服务拒绝访问」。
+- 启动器与内置 WebView 使用当前 Web 服务生成的登录链接，可在服务重启后刷新链接。
+- 「重新安装（修复）」复用现有运行环境。手动停止 Web 后，守护进程等待用户重新启动。
 
 **3.0**（待实机验证）
 - **rootfs 从 Alpine 换为 Ubuntu 24.04 Noble base（glibc）**，Node 22 由 NodeSource 官方 deb 安装——彻底解决 Alpine musl + node22 + dsh 0.2.2-rc.5 原生层 SIGSEGV（每次拉完模型列表必崩，exit 139）

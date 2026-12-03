@@ -128,14 +128,15 @@ final class RefreshTask implements Runnable {
             act.setLog(j);
             return;
         }
-        boolean up = MainActivity.jsonBool(j, "running") || act.portOpen(p);
-        String url = MainActivity.jsonStr(j, "url");
-        if (up) {
-            act.setStatus("● 运行中\n端口 " + p + (url.isEmpty() ? "" : "\n" + url));
-        } else {
-            act.setStatus("○ 未运行\n端口 " + p + " 无响应");
+        String error = MainActivity.jsonStr(j, "error");
+        if (!error.isEmpty() || j.startsWith("ERR ")) {
+            act.setStatus("⚠ 无法读取 DSH 状态");
+            act.setLog(error.isEmpty() ? j : error);
+            return;
         }
-        act.setLog(j);
+        boolean up = MainActivity.jsonBool(j, "running", act.portOpen(p));
+        act.setStatus(up ? "● 运行中\n端口 " + p : "○ 未运行\n端口 " + p + " 无响应");
+        act.setLog(up ? "DSH Web 已就绪。" : "DSH Web 已停止。");
     }
 }
 
@@ -157,15 +158,16 @@ final class StartTask implements Runnable {
             act.setLog(j);
             return;
         }
-        boolean up = MainActivity.jsonBool(j, "ok") || act.portOpen(p);
+        boolean up = MainActivity.jsonBool(j, "ok", "starting".equals(j) && act.portOpen(p));
         long dt = (System.currentTimeMillis() - t0) / 1000L;
-        String url = MainActivity.jsonStr(j, "url");
         if (up) {
-            act.setStatus("● 已启动 · " + dt + "s" + (url.isEmpty() ? "" : "\n" + url));
+            act.setStatus("● 已启动 · " + dt + "s");
+            act.setLog("DSH Web 已就绪。");
         } else {
             act.setStatus("✕ 启动失败 · " + dt + "s\n看下方日志");
+            String log = act.api("/log");
+            act.setLog(log.isEmpty() || log.startsWith("ERR ") ? j : log);
         }
-        act.setLog(j);
     }
 }
 
@@ -187,8 +189,9 @@ final class StopTask implements Runnable {
             return;
         }
         boolean up = act.portOpen(p);
-        act.setStatus(up ? "⚠ 仍在运行\n端口 " + p + " 仍有响应" : "○ 已停止");
-        act.setLog(j);
+        boolean stopped = MainActivity.jsonBool(j, "ok", "stopping".equals(j) && !up);
+        act.setStatus(stopped ? "○ 已停止" : up ? "⚠ 仍在运行\n端口 " + p + " 仍有响应" : "⚠ 停止请求失败");
+        act.setLog(stopped ? "DSH Web 已停止。" : j);
     }
 }
 
@@ -202,14 +205,13 @@ final class OpenTask implements Runnable {
     }
 
     public void run() {
-        int p = act.getPort();
         String url = act.readUrl();
         if (url.isEmpty()) {
             act.setStatus("✕ 没有可用 token\n先点「启动」再试");
             act.setLog("open: /url 与 /status 都没取到 URL");
             return;
         }
-        act.appendLog("open → " + url);
+        act.appendLog("正在打开 DSH Web 界面。");
         act.launchUrl(url);
     }
 }
@@ -231,8 +233,8 @@ final class CopyTask implements Runnable {
             return;
         }
         act.copyToClipboard(url);
-        act.setStatus("● 运行中\n链接已复制\n" + url);
-        act.setLog(url);
+        act.setStatus("● 运行中\n链接已复制");
+        act.setLog("已复制 DSH Web 链接。");
     }
 }
 

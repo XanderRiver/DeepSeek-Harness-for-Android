@@ -102,46 +102,13 @@ public class WebActivity extends Activity {
         if (fresh.equals(entryUrl)) {
             return;
         }
-        Log.i(TAG, "token rotated, reload " + fresh);
+        Log.i(TAG, "Web session address changed, reloading");
         entryUrl = fresh;
         web.loadUrl(fresh);
     }
 
     static String fetchUrl(Activity a) {
-        java.net.HttpURLConnection c = null;
-        try {
-            c = (java.net.HttpURLConnection) new java.net.URL(
-                    "http://127.0.0.1:" + MainActivity.CTRL_PORT + "/url").openConnection();
-            c.setConnectTimeout(2500);
-            c.setReadTimeout(4000);
-            c.setUseCaches(false);
-            String tok = "";
-            java.io.File f = new java.io.File(a.getFilesDir(), "control.token");
-            if (f.exists()) {
-                java.io.BufferedReader r = new java.io.BufferedReader(
-                        new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
-                tok = r.readLine();
-                r.close();
-            }
-            if (tok != null && tok.trim().length() > 0) {
-                c.setRequestProperty("X-DSH-Token", tok.trim());
-            }
-            java.io.InputStream in = c.getInputStream();
-            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[2048];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                bo.write(buf, 0, n);
-            }
-            in.close();
-            return MainActivity.jsonStr(new String(bo.toByteArray(), "UTF-8"), "url");
-        } catch (Exception e) {
-            return null;
-        } finally {
-            if (c != null) {
-                c.disconnect();
-            }
-        }
+        return MainActivity.urlFromResponse(MainActivity.api(a, "/url"));
     }
 
     void openExternal(String url) {

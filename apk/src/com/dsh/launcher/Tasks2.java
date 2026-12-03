@@ -97,10 +97,13 @@ final class Confirms {
 
     static void first(final InstallerActivity act, final boolean install) {
         AlertDialog.Builder b = new AlertDialog.Builder(act);
-        b.setTitle(install ? "安装 DSH" : "卸载 DSH");
-        b.setMessage(install
-                ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
-                : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？");
+        boolean repair = install && act.installed;
+        b.setTitle(repair ? "修复 DSH" : install ? "安装 DSH" : "卸载 DSH");
+        b.setMessage(repair
+                ? "将刷新并重启 DSH 服务，保留已安装的运行环境、登录状态、会话和工作区。\n\n继续？"
+                : install
+                    ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
+                    : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？");
         b.setPositiveButton("继续", new ConfirmFirst(act, install));
         b.setNegativeButton("取消", new CancelClick());
         b.setCancelable(true);
@@ -260,6 +263,11 @@ class DetectTask extends Thread {
         if (res.contains("DSH_PRESENT")) {
             act.installed = true;
             if (!act.panelMode) {
+                String status = MainActivity.api(act, "/status");
+                if (!status.contains("\"running\"")) {
+                    String recovery = InstallerActivity.DSH_ROOT + "/bin/ensure-control.sh";
+                    act.runSu("if [ -x " + recovery + " ]; then sh " + recovery + "; fi");
+                }
                 act.openPanel();
                 return;
             }
@@ -298,12 +306,14 @@ class InstallTask extends Thread {
             act.showLog(true);
             return;
         }
-        if (!act.prepareRootfs()) {
-            act.setStatus("Alpine 系统包不可用\n\n检查网络后点「重新安装」再试", Colors.RED);
+        boolean repair = act.installed;
+        if (!repair && !act.prepareRootfs()) {
+            act.setStatus("Ubuntu 系统包不可用\n\n检查网络后再试", Colors.RED);
             act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
             return;
         }
-        int code = ScriptRunner.run(act, "sh " + InstallerActivity.INSTALL_SH, InstallerActivity.LOG_INSTALL);
+        String command = "sh " + InstallerActivity.INSTALL_SH + (repair ? " --repair" : "");
+        int code = ScriptRunner.run(act, command, InstallerActivity.LOG_INSTALL);
 
         boolean present = act.runSu("test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT").contains("DSH_PRESENT");
         if (code == 0 && present) {
