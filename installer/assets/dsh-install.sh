@@ -499,6 +499,14 @@ DHOME=$DH/home
 RUN=$DHOME/.dsh-run
 BIN=$DH/bin
 mkdir -p "$RUN" 2>/dev/null
+# 只看 LISTEN 会漏掉"端口在但服务不接活"的情况，优先真连一次。
+alive() {
+    if [ -x /system/bin/nc ]; then
+        echo -n '' | /system/bin/nc -w 3 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
+    fi
+    netstat -tln 2>/dev/null | grep 'LISTEN' | grep -q ":$1 " && return 0
+    return 1
+}
 while :; do
     sleep 30
     if [ -f "$RUN/hold" ]; then
@@ -511,11 +519,11 @@ while :; do
         fi
         rm -f "$RUN/hold" 2>/dev/null
     fi
-    if ! netstat -tln 2>/dev/null | grep -q ':63615 '; then
+    if ! alive 63615; then
         echo "[$(date)] web 掉线，重新拉起" >> "$RUN/watchdog.log" 2>&1
         sh "$BIN/boot.sh" >> "$RUN/watchdog.log" 2>&1
     fi
-    if ! netstat -tln 2>/dev/null | grep -q ':63616 '; then
+    if ! alive 63616; then
         echo "[$(date)] 控制服务掉线，重新拉起" >> "$RUN/watchdog.log" 2>&1
         sh "$BIN/start-control.sh" >> "$RUN/watchdog.log" 2>&1
     fi
@@ -567,12 +575,14 @@ for p in /proc/[0-9]*; do
 done
 sleep 1
 
-: > "$LOG"
+[ -f "$LOG" ] || : > "$LOG"
+echo "=== boot $(date) ===" >> "$LOG"
 cd /data/dsh-workspace || exit 1
 LAUNCH=setsid
 command -v setsid >/dev/null 2>&1 || LAUNCH=
 # 老版本不限堆，长时间跑会把设备内存吃满被 lmkd 干掉；限一下最稳。
-$LAUNCH /usr/bin/node --max-old-space-size=768 "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
+# 外面套一层 sh，进程死掉时把退出码写进日志，方便下次定位是不是被信号带走。
+$LAUNCH /bin/sh -c "/usr/bin/node --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
 # 内存紧张时 lmkd 会挑大个子开刀；-1000 让它优先杀别人
 sleep 1
@@ -674,6 +684,20 @@ function portOpen(port, cb) {
   s.on('error', () => fin(false));
 }
 
+// 端口探测偶尔会因为连接队列/服务忙而误判，这里再看一眼进程表兜底。
+function procAlive() {
+  try {
+    const pids = fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x));
+    for (const p of pids) {
+      try {
+        const c = fs.readFileSync('/proc/' + p + '/cmdline', 'utf8');
+        if (c.indexOf('dsh/lib/bin.js') >= 0) return true;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return false;
+}
+
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
   const send = (code, obj) => {
@@ -686,7 +710,11 @@ const server = http.createServer((req, res) => {
   if (path === '/ping') return send(200, { pong: true, pid: process.pid });
   if (path === '/url') return send(200, { url: readUrl() });
   if (path === '/status') {
-    return portOpen(WEB_PORT, (up) => send(200, { running: up, port: WEB_PORT, url: up ? readUrl() : '' }));
+    return portOpen(WEB_PORT, (up) => {
+      // 探测失败但进程还在（服务忙/连接队列满）时也算运行中，避免启动器误报未运行。
+      const alive = up || procAlive();
+      send(200, { running: alive, port: WEB_PORT, url: alive ? readUrl() : '', probe: up });
+    });
   }
   if (path === '/start') {
     return run(BOOT, [], (err, out) => send(200, { ok: !err, output: out.slice(-4000), url: readUrl() }));
