@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">DSH for Android</string>
     <color name="page">#F7F7F9</color>
     <color name="surface">#FFFFFF</color>
     <color name="secondary_surface">#E8EAF0</color>

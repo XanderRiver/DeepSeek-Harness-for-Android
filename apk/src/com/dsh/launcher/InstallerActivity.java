@@ -1,7 +1,7 @@
 package com.dsh.launcher;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Bundle;
@@ -60,7 +60,7 @@ public class InstallerActivity extends Activity {
     private TextView subtitle;
     private TextView logTitle;
     private int statusColor = R.color.accent;
-    private AlertDialog confirmation;
+    private Dialog confirmation;
     private boolean confirmationInstall;
     private boolean confirmationSecond;
 
@@ -181,15 +181,11 @@ public class InstallerActivity extends Activity {
         logScroll.setVisibility(visibility);
     }
 
-    void showConfirmation(AlertDialog dialog, boolean install, boolean second) {
+    void showConfirmation(Dialog dialog, boolean install, boolean second) {
         confirmation = dialog;
         confirmationInstall = install;
         confirmationSecond = second;
-        dialog.setCanceledOnTouchOutside(false);
         dialog.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(
-                getColor(install ? R.color.accent : R.color.danger));
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(getColor(R.color.muted));
     }
 
     void showRepair(final boolean show) {

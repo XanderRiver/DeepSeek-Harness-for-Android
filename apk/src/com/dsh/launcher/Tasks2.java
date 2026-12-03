@@ -1,6 +1,6 @@
 package com.dsh.launcher;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.DialogInterface;
 import android.util.Log;
 import android.view.View;
@@ -93,31 +93,26 @@ class RepairVisibilityPost implements Runnable {
 
 final class Confirms {
 
-    static void first(final InstallerActivity act, final boolean install) {
-        AlertDialog.Builder b = new AlertDialog.Builder(act);
+    static void first(InstallerActivity act, boolean install) {
         boolean repair = install && act.installed;
-        b.setTitle(repair ? "修复 DSH" : install ? "安装 DSH" : "卸载 DSH");
-        b.setMessage(repair
+        String title = repair ? "修复 DSH" : install ? "安装 DSH" : "卸载 DSH";
+        String message = repair
                 ? "将刷新并重启 DSH 服务，保留已安装的运行环境、登录状态、会话和工作区。\n\n继续？"
                 : install
                     ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
-                    : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？");
-        b.setPositiveButton("继续", new ConfirmFirst(act, install));
-        b.setNegativeButton("取消", new CancelClick());
-        b.setCancelable(true);
-        act.showConfirmation(b.create(), install, false);
+                    : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？";
+        Dialog dialog = LauncherUi.confirmation(act, title, message, "继续", !install,
+                new ConfirmFirst(act, install));
+        act.showConfirmation(dialog, install, false);
     }
 
-    static void second(final InstallerActivity act, final boolean install) {
-        AlertDialog.Builder b = new AlertDialog.Builder(act);
-        b.setTitle("最后确认");
-        b.setMessage(install
+    static void second(InstallerActivity act, boolean install) {
+        String message = install
                 ? "即将以 root 身份写入应用私有目录、设置权限并启动后台服务。\n\n确认执行？"
-                : "即将以 root 身份删除 DSH 全部文件并移除开机自启。\n\n确认执行？");
-        b.setPositiveButton("确认执行", new ConfirmSecond(act, install));
-        b.setNegativeButton("取消", new CancelClick());
-        b.setCancelable(true);
-        act.showConfirmation(b.create(), install, true);
+                : "即将以 root 身份删除 DSH 全部文件并移除开机自启。\n\n确认执行？";
+        Dialog dialog = LauncherUi.confirmation(act, "最后确认", message, "确认执行", !install,
+                new ConfirmSecond(act, install));
+        act.showConfirmation(dialog, install, true);
     }
 }
 
@@ -173,13 +168,6 @@ class ConfirmSecond implements DialogInterface.OnClickListener {
         } else {
             act.startOfficialUninstall();
         }
-    }
-}
-
-class CancelClick implements DialogInterface.OnClickListener {
-    public void onClick(DialogInterface d, int which) {
-        Log.i("DSHCONF", "cancel which=" + which);
-        d.dismiss();
     }
 }
 
