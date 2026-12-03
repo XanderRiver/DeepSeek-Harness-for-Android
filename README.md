@@ -2,7 +2,7 @@
 
 把 **DeepSeek Harness（DSH）** 装进安卓手机：一个 APK 负责安装、启停、卸载，并自带浏览器界面。
 
-面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备。从 2.0 起**不再依赖 Termux**——安装器会下载 Alpine minirootfs 到 `/data/local/dsh`，用 `chroot` 跑起一个真正的 Linux 环境，DSH 完全跑在本机。
+面向 **已 root**（KernelSU / Magisk / APatch）的 arm64 设备。从 2.0 起**不再依赖 Termux**——安装器会下载 Ubuntu 24.04 Noble base arm64 rootfs 到 `/data/local/dsh`，用 `chroot` 跑起一个真正的 Linux 环境，DSH 完全跑在本机。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | APK | 包名 | 作用 |
 |---|---|---|
-| `DSH-2.0.apk` | `com.dsh.launcher` | 安装 + 启动器 + 内置 WebView，一个应用全包 |
+| `DSH-3.0.apk` | `com.dsh.launcher` | 安装 + 启动器 + 内置 WebView，一个应用全包 |
 
 一个图标，三种状态：
 
@@ -22,13 +22,13 @@
 
 - Android 8.0+（minSdk 26），arm64-v8a
 - **已 root**：KernelSU / Magisk / APatch 任一
-- 能访问 Alpine 镜像与 npm registry（安装器会自动试 dl-cdn、清华、阿里三个源）
+- 能访问 Ubuntu/NodeSource 镜像与 npm registry（安装器会自动切换 npm 至国内镜像）
 
 不需要装 Termux。
 
 ## 安装
 
-1. 安装 `DSH-2.0.apk`，打开。
+1. 安装 `DSH-3.0.apk`，打开。
 2. 首次会提示「未获得 root 权限」。点那行提示跳到 KernelSU / Magisk，给 **DSH** 授予 root。
 3. **从最近任务里划掉 DSH，再重新打开**（root 管理器只在进程启动时挂载 `su`）。
 4. 界面变成「安装」按钮 → 点击 → **两次确认** → 开始安装。
@@ -51,7 +51,7 @@
 
 ```
 /data/local/dsh/
-  rootfs/                  Alpine 3.21 minirootfs（aarch64）
+  rootfs/                  Ubuntu 24.04 Noble base（aarch64, glibc）
   home/                    bind 到 chroot 的 /root（DSH_HOME、启动脚本、控制服务）
   bin/                     boot.sh / stop.sh / start-control.sh
 /data/dsh-workspace/       bind 到 chroot 的 /data/dsh-workspace（工作区，/workspace 是软链）
@@ -147,7 +147,7 @@ $env:JAVA_HOME           = "C:\Program Files\Java\jdk-21.0.11"
 pwsh -File .\build.ps1
 ```
 
-产物落在 `dist/DSH-2.0.apk`。脚本依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
+产物落在 `dist/DSH-3.0.apk`。脚本依次跑 `aapt2 compile → aapt2 link → javac → d8 → zipalign → apksigner`。
 
 改图标：把 256×256 PNG 放到 `tools/icon/exe/exe-256x256.png`，跑 `tools\gen-icons.ps1`。
 
@@ -156,10 +156,10 @@ pwsh -File .\build.ps1
 ## 技术要点（踩过的坑）
 
 1. **`process.platform === 'android'`**
-   Termux 的 Node 是 `--dest-os=android` 编译的，`platform` 不是 `linux`，DSH 的原生模块按 `linux-arm64-gnu` 找 binding 会失败。2.0 换成 Alpine + 官方 linux-arm64 的 Node，这个问题从根上消失，`node-addon-require-builtin` 与 `flock.js` 都不再需要 patch。
+   Termux 的 Node 是 `--dest-os=android` 编译的，`platform` 不是 `linux`，DSH 的原生模块按 `linux-arm64-gnu` 找 binding 会失败。3.0 换用 Ubuntu glibc + 官方 linux-arm64 的 Node（由 NodeSource deb 安装），这个问题从根上消失，`node-addon-require-builtin` 与 `flock.js` 都不再需要 patch，`--expose-internals` 也不再需要。
 
 2. **`flock is not supported on android-arm64`**
-   只认 linux/darwin 的 `node-addon-system/lib/flock.js` 在 1.0 里必须打 no-op 补丁；2.0 的 `platform` 是 `linux`，无需处理。
+   只认 linux/darwin 的 `node-addon-system/lib/flock.js` 在 1.0 里必须打 no-op 补丁；3.0 的 `platform` 是 `linux`（glibc 变体）无需处理。
 
 3. **KernelSU 的 `su` 不在 app 的 mount namespace 里**
    即使已在管理器里授权，普通 app 的 namespace 里也没有 `/system/bin/su`（`execve` 返回 ENOENT）。必须 `su -M -c` 进 master namespace。安装器所有 root 调用都走 `-M`。
@@ -181,9 +181,15 @@ pwsh -File .\build.ps1
 
 ## 版本记录
 
+**3.0**（待实机验证）
+- **rootfs 从 Alpine 换为 Ubuntu 24.04 Noble base（glibc）**，Node 22 由 NodeSource 官方 deb 安装——彻底解决 Alpine musl + node22 + dsh 0.2.2-rc.5 原生层 SIGSEGV（每次拉完模型列表必崩，exit 139）
+- SEGV 引发的连锁：控制服务监督重启循环 → load 20+ → 联发科 `wdtk-*` 硬件看门狗线程饿死 → 整机 Watchdog 强制复位。换 glibc 从根上断掉这条链
+- 启动命令去掉 `--expose-internals`、`--require netguard.cjs`（glibc 下原生模块直接可用）
+- 版本号 versionCode 53 / versionName 3.0
+
 **2.0**（实机验证通过，已发布）
 - 安装器与启动器合并成单一 APK（`com.dsh.launcher`），一个图标
-- 去掉 Termux 依赖：Alpine minirootfs + chroot，安装/卸载全自动
+- 去掉 Termux 依赖：Ubuntu glibc rootfs + chroot，安装/卸载全自动
 - rootfs 内置进 APK，安装不再依赖设备上有 curl / wget
 - 工作区固定为 `/data/dsh-workspace` 并自动登记为默认工作区，首次安装即建好
 - 从 1.0 迁移：凭据、会话、storages 自动搬运，会话目录名同步还原

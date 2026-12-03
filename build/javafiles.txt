@@ -1,0 +1,5 @@
+C:\Users\star_\.deepseek-harness\DeepSeek-Harness-for-Android\apk\src\com\dsh\launcher\InstallerActivity.java
+C:\Users\star_\.deepseek-harness\DeepSeek-Harness-for-Android\apk\src\com\dsh\launcher\MainActivity.java
+C:\Users\star_\.deepseek-harness\DeepSeek-Harness-for-Android\apk\src\com\dsh\launcher\Tasks.java
+C:\Users\star_\.deepseek-harness\DeepSeek-Harness-for-Android\apk\src\com\dsh\launcher\Tasks2.java
+C:\Users\star_\.deepseek-harness\DeepSeek-Harness-for-Android\apk\src\com\dsh\launcher\WebActivity.java
