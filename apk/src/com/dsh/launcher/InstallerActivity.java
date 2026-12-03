@@ -32,21 +32,20 @@ public class InstallerActivity extends Activity {
 
     static final String DSH_ROOT = "/data/local/dsh";
     static final String ROOTFS = DSH_ROOT + "/rootfs";
-    static final String ROOTFS_MARK = ROOTFS + "/etc/alpine-release";
+    static final String ROOTFS_MARK = ROOTFS + "/etc/os-release";
     static final String DSH_JS = ROOTFS + "/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js";
     static final String DSH_PKG = ROOTFS + "/usr/lib/node_modules/@deepseek-ai/dsh/package.json";
     static final String TMP_DIR = "/data/local/tmp";
     static final String INSTALL_SH = TMP_DIR + "/dsh-install.sh";
     static final String UNINSTALL_SH = TMP_DIR + "/dsh-uninstall.sh";
-    static final String ROOTFS_TARBALL = TMP_DIR + "/alpine-rootfs.tar.gz";
+    static final String ROOTFS_TARBALL = TMP_DIR + "/ubuntu-rootfs.tar.gz";
     static final String LOG_INSTALL = TMP_DIR + "/dsh-install.log";
     static final String LOG_UNINSTALL = TMP_DIR + "/dsh-uninstall.log";
 
     /** Android 的 shell 里没有 curl/wget，rootfs 只能由 App 自己下。 */
     static final String[] ROOTFS_URLS = {
-            "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
-            "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
-            "https://mirrors.aliyun.com/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
+            "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz",
+            "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz",
     };
 
     static final int MODE_FAILED = 0;
@@ -282,14 +281,14 @@ public class InstallerActivity extends Activity {
     }
 
     /**
-     * 保证 /data/local/tmp/alpine-rootfs.tar.gz 就位。
-     * 优先用安装包里自带的 rootfs（3.8 MB，随 APK 一起发），
+     * 保证 /data/local/tmp/ubuntu-rootfs.tar.gz 就位。
+     * 优先用安装包里自带的 rootfs（~30 MB gzip），
      * 万一取不到再走网络下载——系统 shell 里没有 curl/wget，只能 App 自己下。
      */
     boolean prepareRootfs() {
         String size = runSu("stat -c %s '" + ROOTFS_TARBALL + "' 2>/dev/null");
         try {
-            if (Long.parseLong(size.trim()) > 2000000L) {
+            if (Long.parseLong(size.trim()) > 20000000L) {
                 appendLog("OK: 已有 rootfs 包，跳过释放");
                 return true;
             }
@@ -302,7 +301,7 @@ public class InstallerActivity extends Activity {
         }
         appendLog("WARN: 内置 rootfs 释放失败，改为联网下载");
 
-        File tmp = new File(getCacheDir(), "alpine-rootfs.tar.gz");
+        File tmp = new File(getCacheDir(), "ubuntu-rootfs.tar.gz");
         for (String url : ROOTFS_URLS) {
             appendLog("下载 rootfs：" + url.replaceFirst("^https://([^/]+)/.*$", "$1"));
             if (!downloadTo(url, tmp)) {
