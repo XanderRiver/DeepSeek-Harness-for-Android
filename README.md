@@ -204,12 +204,6 @@ pwsh -File .\build.ps1
 - 启动器与内置 WebView 使用当前 Web 服务生成的登录链接，可在服务重启后刷新链接。
 - 「重新安装（修复）」复用现有 Ubuntu 运行环境。手动停止 Web 后，守护进程等待用户重新启动。
 
-**3.0**（待实机验证）
-- **rootfs 从 Alpine 换为 Ubuntu 24.04 Noble base（glibc）**，Node 22 由 NodeSource 官方 deb 安装——彻底解决 Alpine musl + node22 + dsh 0.2.2-rc.5 原生层 SIGSEGV（每次拉完模型列表必崩，exit 139）
-- SEGV 引发的连锁：控制服务监督重启循环 → load 20+ → 联发科 `wdtk-*` 硬件看门狗线程饿死 → 整机 Watchdog 强制复位。换 glibc 从根上断掉这条链
-- 启动命令去掉 `--expose-internals`、`--require netguard.cjs`（glibc 下原生模块直接可用）
-- 版本号 versionCode 53 / versionName 3.0
-
 **2.0**（实机验证通过，已发布）
 - 安装器与启动器合并成单一 APK（`com.dsh.launcher`），一个图标
 - 去掉 Termux 依赖：Ubuntu glibc rootfs + chroot，安装/卸载全自动
