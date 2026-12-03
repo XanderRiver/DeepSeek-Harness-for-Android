@@ -89,6 +89,19 @@ if [ -f "$TMP/dsh-diag-only" ]; then
         echo "== control.log tail =="; tail -40 "$RUN/control.log" 2>&1
         echo "== boot.txt =="; tail -40 "$TMP/dsh-boot.txt" 2>&1
         echo "== profile =="; ls -la "$DHOME/.dsh/profiles/web" 2>&1
+        echo "== chroot dirs =="; crun /bin/sh -c 'ls -ld /run /dev/shm /tmp /root 2>&1' 2>&1
+        echo "== write test =="; crun /bin/sh -c 'echo x > /tmp/_w && echo TMP_OK; echo y > /root/_w && echo ROOT_OK; echo z > /dev/shm/_w 2>/dev/null && echo SHM_OK' 2>&1
+        echo "== dsh tree =="; ls -lan "$DHOME/.dsh" 2>&1
+        echo "== storages =="; ls -lan "$DHOME/.dsh/storages" 2>&1
+        echo "== sessions =="; ls -lan "$DHOME/.dsh/sessions" 2>&1 | head -12
+        echo "== api probe =="; crun /usr/bin/node -e "fetch('http://127.0.0.1:63615/api').then(r=>console.log('API',r.status)).catch(e=>console.log('APIERR',e.message))" 2>&1
+        echo "== fresh instance =="
+        $CHROOT "$ROOTFS" /bin/sh -c 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export HOME=/root; export DSH_HOME=/root/.dsh; export DSH_PERMISSION_MODE=danger-full-access; cd /data/dsh-workspace 2>/dev/null || cd /; nohup /usr/bin/node /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --host 127.0.0.1 --port 63617 --no-open > /root/.dsh-run/trial.log 2>&1 &' 2>&1
+        sleep 12
+        echo "-- trial.log --"; tail -20 "$RUN/trial.log" 2>&1
+        echo "-- probe 63617 --"; $CHROOT "$ROOTFS" /usr/bin/node -e "for (const p of ['/api','/']) fetch('http://127.0.0.1:63617'+p).then(r=>console.log(p, r.status)).catch(e=>console.log(p,'ERR',e.message))" 2>&1
+        sleep 2
+        echo "-- kill trial --"; for p in /proc/[0-9]*; do tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'port 63617' && kill "${p#/proc/}" 2>/dev/null; done; echo done
     } >> "$DIAG" 2>&1
     chmod 666 "$DIAG" 2>/dev/null
     ok "诊断已写入 $DIAG"
@@ -125,7 +138,12 @@ mount_ws() {
 }
 
 mount_all() {
-    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" "$ROOTFS/opt" "$ROOTFS/data/dsh-workspace"
+    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/dev/shm" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" "$ROOTFS/opt" "$ROOTFS/data/dsh-workspace"
+
+    # node 的部分库（sqlite/worker）会找 /dev/shm，Android 没有这个目录，补一个 tmpfs
+    if ! mountpoint -q "$ROOTFS/dev/shm" 2>/dev/null; then
+        mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm" 2>/dev/null
+    fi
 
     # 装了 dsh-system 模块时，把模块目录挂进 chroot，DSH 里就能用 dsh-sys
     if [ -d "$SYS_MOD" ]; then
@@ -507,6 +525,16 @@ alive() {
     netstat -tln 2>/dev/null | grep 'LISTEN' | grep -q ":$1 " && return 0
     return 1
 }
+
+# 端口活着但服务树没挂上时（/api 返回 404）也要重来一次。
+api_ok() {
+    DH=/data/local/dsh
+    CH=""
+    command -v chroot >/dev/null 2>&1 && CH="chroot"
+    [ -n "$CH" ] || { [ -x /data/adb/ksu/bin/busybox ] && CH="/data/adb/ksu/bin/busybox chroot"; }
+    [ -n "$CH" ] || return 0
+    $CH "$DH/rootfs" /usr/bin/node -e "fetch('http://127.0.0.1:63615/api').then(r=>process.exit(r.status===404?1:0)).catch(()=>process.exit(1))" >/dev/null 2>&1
+}
 while :; do
     sleep 30
     if [ -f "$RUN/hold" ]; then
@@ -519,8 +547,8 @@ while :; do
         fi
         rm -f "$RUN/hold" 2>/dev/null
     fi
-    if ! alive 63615; then
-        echo "[$(date)] web 掉线，重新拉起" >> "$RUN/watchdog.log" 2>&1
+    if ! alive 63615 || ! api_ok; then
+        echo "[$(date)] web 掉线或 API 未挂载，重新拉起" >> "$RUN/watchdog.log" 2>&1
         sh "$BIN/boot.sh" >> "$RUN/watchdog.log" 2>&1
     fi
     if ! alive 63616; then
@@ -609,6 +637,28 @@ chmod 666 "$LOG" "$PIDF" 2>/dev/null
 i=0
 while [ $i -lt 60 ]; do
     if /usr/bin/node -e "const n=require('net');const s=n.connect($PORT,'$HOST');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+        # 端口起来不等于服务树正常：插件初始化失败时 /api 会返回 404（正常应是 401）。
+        # 这种情况只能重启一次，否则页面会一直 "Failed to fetch"。
+        api_ok() {
+            /usr/bin/node -e "fetch('http://127.0.0.1:$PORT/api').then(r=>process.exit(r.status===404?1:0)).catch(()=>process.exit(1))" 2>/dev/null
+        }
+        api_ok
+        A=$?
+        if [ $A -ne 0 ]; then
+            for p in /proc/[0-9]*; do
+                [ -r "$p/cmdline" ] || continue
+                tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js' && kill "${p#/proc/}" 2>/dev/null
+            done
+            sleep 2
+            $LAUNCH /bin/sh -c "/usr/bin/node --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
+            i=0
+            while [ $i -lt 45 ]; do
+                sleep 1
+                api_ok && break
+                i=$((i + 1))
+            done
+            echo "API-RESTARTED"
+        fi
         echo "READY"
         grep -o 'http://[^ ]*' "$LOG" | tail -1
         exit 0
@@ -810,6 +860,9 @@ rm -f /data/adb/service.d/99-dsh-web.sh
 ok "自启已写入"
 
 step "启动服务"
+# 历史版本可能把 .dsh 下的目录 chown 成了别的 app uid，统一收回 root，避免偶发写失败。
+chown -R 0:0 "$DHOME/.dsh" 2>/dev/null
+chmod 700 "$DHOME/.dsh/sessions" 2>/dev/null
 sh "$BIN/start-control.sh"
 sh "$BIN/boot.sh" 2>&1 | tail -6
 sh "$BIN/start-watchdog.sh"
