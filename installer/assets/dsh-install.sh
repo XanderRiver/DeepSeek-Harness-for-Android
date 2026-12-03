@@ -105,6 +105,7 @@ if [ -f "$TMP/dsh-diag-only" ]; then
     } >> "$DIAG" 2>&1
     chmod 666 "$DIAG" 2>/dev/null
     ok "诊断已写入 $DIAG"
+    rm -f "$TMP/dsh-diag-only"
     echo "__DSH_DONE__ 0"
     exit 0
 fi
@@ -162,9 +163,11 @@ mount_all() {
     if ! mountpoint -q "$ROOTFS/sys" 2>/dev/null; then
         mount --bind /sys "$ROOTFS/sys" 2>/dev/null
     fi
-    if ! mountpoint -q "$ROOTFS/root" 2>/dev/null; then
-        mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
-    fi
+    # /root 也用同样的去重策略：老版本每次修复都无条件 bind，会叠出十几层
+    while grep -q " $ROOTFS/root " /proc/mounts 2>/dev/null; do
+        umount "$ROOTFS/root" 2>/dev/null || break
+    done
+    mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null
     mount_ws
 
     chmod 1777 "$ROOTFS/tmp" 2>/dev/null
@@ -561,13 +564,46 @@ HOSTDOG
 cat > "$BIN/start-watchdog.sh" <<'HOSTDOGSTART'
 #!/system/bin/sh
 BIN=/data/local/dsh/bin
-if ps -A 2>/dev/null | grep -q 'watchdog\.sh'; then
+# 用 /proc 精确判断，避免把 grep 自己算成已在运行（开机自启时踩过这个坑）
+running=0
+for c in /proc/[0-9]*/cmdline; do
+    [ -r "$c" ] || continue
+    case "$(tr '\0' ' ' < "$c" 2>/dev/null)" in
+        *"bin/watchdog.sh "*) running=1; break ;;
+    esac
+done
+if [ "$running" = "1" ]; then
     exit 0
 fi
 setsid sh "$BIN/watchdog.sh" >/dev/null 2>&1 < /dev/null &
 echo "WATCHDOG_STARTED"
 HOSTDOGSTART
 
+# 现在网上有 host 断网的情况：dsh 启动时会去拉模型列表，没有超时就会永久挂住，
+# 整个进程停在半初始化（/api 404、页面 "Failed to fetch"）。这里给响应头加超时。
+cat > "$DHOME/netguard.cjs" <<'NETGUARD'
+const orig = globalThis.fetch;
+if (typeof orig === 'function') {
+  globalThis.fetch = function (input, init) {
+    const opts = Object.assign({}, init || {});
+    let timer = null;
+    if (!opts.signal) {
+      const ctrl = new AbortController();
+      opts.signal = ctrl.signal;
+      timer = setTimeout(function () {
+        try { ctrl.abort(new Error('dsh: fetch timeout')); } catch (e) {}
+      }, 20000);
+    }
+    const p = orig.call(this, input, opts);
+    if (timer) {
+      const done = function () { clearTimeout(timer); };
+      p.then(done, done);
+    }
+    return p;
+  };
+}
+NETGUARD
+chmod 644 "$DHOME/netguard.cjs"
 chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh" "$BIN/watchdog.sh" "$BIN/start-watchdog.sh"
 
 # chroot 内：启动 / 停止
@@ -610,7 +646,7 @@ LAUNCH=setsid
 command -v setsid >/dev/null 2>&1 || LAUNCH=
 # 老版本不限堆，长时间跑会把设备内存吃满被 lmkd 干掉；限一下最稳。
 # 外面套一层 sh，进程死掉时把退出码写进日志，方便下次定位是不是被信号带走。
-$LAUNCH /bin/sh -c "/usr/bin/node --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
+$LAUNCH /bin/sh -c "/usr/bin/node --require /root/netguard.cjs --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
 # 内存紧张时 lmkd 会挑大个子开刀；-1000 让它优先杀别人
 sleep 1
@@ -650,7 +686,7 @@ while [ $i -lt 60 ]; do
                 tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js' && kill "${p#/proc/}" 2>/dev/null
             done
             sleep 2
-            $LAUNCH /bin/sh -c "/usr/bin/node --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
+            $LAUNCH /bin/sh -c "/usr/bin/node --require /root/netguard.cjs --max-old-space-size=768 '$DJS' --profile web --host '$HOST' --port '$PORT' --no-open; echo \"[WEBEXIT] \$(date +%H:%M:%S) code=\$?\" >> '$LOG'" >> "$LOG" 2>&1 < /dev/null &
             i=0
             while [ $i -lt 45 ]; do
                 sleep 1

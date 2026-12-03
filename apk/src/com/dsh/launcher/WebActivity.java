@@ -29,7 +29,7 @@ public class WebActivity extends Activity {
 
     static final String TAG = "DSHWEB";
 
-    private WebView web;
+    WebView web;
     private String entryUrl;
     private boolean rendererLost;
 
@@ -84,6 +84,64 @@ public class WebActivity extends Activity {
         root.addView(web, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+        web.postDelayed(new UrlWatch(this), 8000L);
+    }
+
+    /** 每次回到前台都对齐一次 token：服务重启后旧页面会 401（表现为「连接异常」）。 */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        new UrlRefresh(this).start();
+    }
+
+    /** 拿到控制服务里的最新 token URL，跟当前页不同就重载。 */
+    void applyFreshUrl(String fresh) {
+        if (web == null || fresh == null || !isHttp(fresh)) {
+            return;
+        }
+        if (fresh.equals(entryUrl)) {
+            return;
+        }
+        Log.i(TAG, "token rotated, reload " + fresh);
+        entryUrl = fresh;
+        web.loadUrl(fresh);
+    }
+
+    static String fetchUrl(Activity a) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(
+                    "http://127.0.0.1:" + MainActivity.CTRL_PORT + "/url").openConnection();
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(4000);
+            c.setUseCaches(false);
+            String tok = "";
+            java.io.File f = new java.io.File(a.getFilesDir(), "control.token");
+            if (f.exists()) {
+                java.io.BufferedReader r = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+                tok = r.readLine();
+                r.close();
+            }
+            if (tok != null && tok.trim().length() > 0) {
+                c.setRequestProperty("X-DSH-Token", tok.trim());
+            }
+            java.io.InputStream in = c.getInputStream();
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            in.close();
+            return MainActivity.jsonStr(new String(bo.toByteArray(), "UTF-8"), "url");
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
     }
 
     void openExternal(String url) {
@@ -244,5 +302,53 @@ public class WebActivity extends Activity {
         public void onPageStarted(WebView v, String url, Bitmap f) {
             route(url);
         }
+    }
+}
+
+/** 后台拉一次最新 token URL。 */
+class UrlRefresh extends Thread {
+    private final WebActivity act;
+
+    UrlRefresh(WebActivity a) {
+        act = a;
+    }
+
+    public void run() {
+        String u = WebActivity.fetchUrl(act);
+        if (u != null && u.length() > 0) {
+            act.runOnUiThread(new ReloadPost(act, u));
+        }
+    }
+}
+
+/** 切回主线程执行重载。 */
+class ReloadPost implements Runnable {
+    private final WebActivity act;
+    private final String url;
+
+    ReloadPost(WebActivity a, String u) {
+        act = a;
+        url = u;
+    }
+
+    public void run() {
+        act.applyFreshUrl(url);
+    }
+}
+
+/** 前台期间每 30 秒对齐一次 token，服务重启后自动换新页面。 */
+class UrlWatch implements Runnable {
+    private final WebActivity act;
+
+    UrlWatch(WebActivity a) {
+        act = a;
+    }
+
+    public void run() {
+        if (act.isFinishing() || act.isDestroyed()) {
+            return;
+        }
+        new UrlRefresh(act).start();
+        act.web.postDelayed(new UrlWatch(act), 30000L);
     }
 }
