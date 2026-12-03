@@ -86,6 +86,7 @@ function Build-Apk {
         "--min-sdk-version", "26",
         "--target-sdk-version", "34",
         "-R", $resZip,
+        "--java", "$work\generated",
         "--auto-add-overlay"
     )
     if ($AssetsDir -and (Test-Path $AssetsDir)) {
@@ -104,7 +105,7 @@ function Build-Apk {
         -encoding UTF-8 `
         -nowarn `
         -d "$work\classes" `
-        $Sources 2>&1 | ForEach-Object { Write-Host $_ }
+        "$work\generated\com\dsh\launcher\R.java" $Sources 2>&1 | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) { throw "javac failed: $LASTEXITCODE" }
 
     Write-Host "=== 3/6 d8 ===" -ForegroundColor Cyan
@@ -168,7 +169,8 @@ $src = @(
     "$apkDir\src\com\dsh\launcher\Tasks2.java",
     "$apkDir\src\com\dsh\launcher\MainActivity.java",
     "$apkDir\src\com\dsh\launcher\Tasks.java",
-    "$apkDir\src\com\dsh\launcher\WebActivity.java"
+    "$apkDir\src\com\dsh\launcher\WebActivity.java",
+    "$apkDir\src\com\dsh\launcher\LauncherUi.java"
 )
 
 $vm = [regex]::Match((Get-Content "$apkDir\AndroidManifest.xml" -Raw), 'android:versionName="([^"]+)"')

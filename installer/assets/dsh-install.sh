@@ -60,26 +60,45 @@ crun() {
         HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 "$@"
 }
 
+# Android mountpoint can miss bind mounts on the same filesystem.
+is_mounted() {
+    awk -v dir="$1" '$5 == dir { found=1; exit } END { exit !found }' /proc/self/mountinfo
+}
+
+remount_bind_readonly() {
+    local busybox
+    for busybox in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
+        if [ -x "$busybox" ]; then
+            "$busybox" mount -o remount,bind,ro "$1" "$2" || return 1
+            break
+        fi
+    done
+    if [ ! -x "$busybox" ]; then
+        mount -o remount,bind,ro "$1" "$2" || return 1
+    fi
+    awk -v dir="$2" '$5 == dir { readonly_mount=($6 ~ /(^|,)ro(,|$)/) } END { exit !readonly_mount }' /proc/self/mountinfo
+}
+
 # 挂载工作区：清自引用软链，复用现有挂载
 mount_ws() {
     local ws_link="$ROOTFS/data/dsh-workspace"
     [ -L "$ws_link" ] && { rm -f "$ws_link" 2>/dev/null; }
     mkdir -p "$WS" "$ws_link" 2>/dev/null
-    mountpoint -q "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || die "failed to mount workspace"
+    is_mounted "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || die "failed to mount workspace"
     ok "workspace mounted: $WS → $ws_link"
 }
 
 # 挂载所有必要的文件系统
 mount_all() {
     # Ubuntu base 包里 dev/ 是空的（没有 shm），Alpine 才有 —— 先建目录再挂
-    mkdir -p "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/dev/shm" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" 2>/dev/null || true
+    mkdir -p "$DHOME" "$ROOTFS/proc" "$ROOTFS/dev" "$ROOTFS/dev/shm" "$ROOTFS/sys" "$ROOTFS/root" "$ROOTFS/tmp" || die "failed to prepare chroot directories"
     # 每个 mount 都带 || warn：脚本是 set -e，任何一个挂载失败都会静默退出
-    mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null || warn "mount proc failed"
-    mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null || warn "mount /dev failed"
-    mountpoint -q "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm" 2>/dev/null || warn "mount dev/shm failed"
-    mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null || warn "mount /sys failed"
-    mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" 2>/dev/null || warn "mount home failed"
-    [ -d "$SYS_MOD/opt" ] && { mountpoint -q "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt" 2>/dev/null || warn "mount opt failed"; }
+    is_mounted "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc" 2>/dev/null || warn "mount proc failed"
+    is_mounted "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev" 2>/dev/null || warn "mount /dev failed"
+    is_mounted "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm" 2>/dev/null || warn "mount dev/shm failed"
+    is_mounted "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys" 2>/dev/null || warn "mount /sys failed"
+    is_mounted "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root" || die "failed to mount DSH home"
+    [ -d "$SYS_MOD/opt" ] && { is_mounted "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt" 2>/dev/null || warn "mount opt failed"; }
     mount_ws
     ok "all mounts completed"
 }
@@ -113,6 +132,28 @@ detach_rootfs() {
 }
 
 DSH_BIN="$ROOTFS/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+chroot_service_pids() {
+    local pid
+    for pid in $(pidof node); do
+        [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$ROOTFS" ] || continue
+        case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+            *" ${DSH_BIN#"$ROOTFS"} --profile web "*) printf '%s\n' "$pid" ;;
+            *" /root/control.js "*) [ "$1" = all ] && printf '%s\n' "$pid" ;;
+        esac
+    done
+    return 0
+}
+
+stop_chroot_services() {
+    local pid i
+    for pid in $(chroot_service_pids "$1"); do kill "$pid" 2>/dev/null || true; done
+    for i in $(seq 1 10); do
+        [ -z "$(chroot_service_pids "$1")" ] && return 0
+        sleep 1
+    done
+    [ -z "$(chroot_service_pids "$1")" ]
+}
+
 install_runtime() {
 # 检查或准备 rootfs
 if is_ubuntu_rootfs; then
@@ -125,6 +166,7 @@ else
 
     if [ -x "$ROOTFS/bin/sh" ] || [ -d "$ROOTFS/etc" ]; then
         step "existing rootfs is not Ubuntu — detaching old rootfs"
+        stop_chroot_services all || die "old chroot services did not stop"
         detach_rootfs
         # 还有残留挂载就只改名隔离，绝不 rm（rm 会顺着 bind 删到 home）
         if awk -v r="$ROOTFS/" 'index($2, r) == 1 {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
@@ -218,39 +260,100 @@ else
     install_runtime
 fi
 
-# Data migration (from Termux 1.0 if exists)
-OLD_DSH=/data/data/com.termux/files/home/.dsh
-if [ -d "$OLD_DSH" ] && [ ! -f "$DHOME/.dsh/migrated" ]; then
-    step "migrating data from Termux..."
-    mkdir -p "$DHOME/.dsh" 2>/dev/null
-    for f in .credentials.yaml .anonymous-user-id settings.yaml; do
-        [ -f "$OLD_DSH/$f" ] && cp "$OLD_DSH/$f" "$DHOME/.dsh/" 2>/dev/null
-    done
-    for d in sessions storages; do
-        [ -d "$OLD_DSH/$d" ] && cp -r "$OLD_DSH/$d" "$DHOME/.dsh/" 2>/dev/null
-    done
-    # Rename workspace directory
-    if [ -d "$OLD_DSH/storages" ]; then
-        find "$DHOME/.dsh/storages" -type d -name '--workspace--' 2>/dev/null | while read ws; do
-            mv "$ws" "$(dirname "$ws")/--data-dsh-workspace--" 2>/dev/null
-        done
+install_pnpm() {
+    local version stage archive
+    if version=$(crun /bin/sh -c 'cd / && pnpm --version' 2>/dev/null); then
+        ok "pnpm $version already available"
+        return 0
     fi
-    # Rewrite paths in storages
-    find "$DHOME/.dsh/storages" -name '*.json' -o -name '*.yaml' 2>/dev/null | while read f; do
-        sed -i 's|/data/data/com.termux/files/home/.dsh|/root/.dsh|g; s|/data/data/com.termux/files/home/workspace|/data/dsh-workspace|g' "$f" 2>/dev/null
-    done
-    touch "$DHOME/.dsh/migrated"
-    ok "data migrated from Termux"
-fi
 
-# Default workspace.json setup
-mkdir -p "$DHOME/.dsh/storages/workspace" 2>/dev/null
-if [ ! -f "$DHOME/.dsh/storages/workspace/workspace.json" ]; then
-    cat > "$DHOME/.dsh/storages/workspace/workspace.json" <<'WSJSON'
-{"global":{"defaultWorkspaceId":"--data-dsh-workspace--"},"byId":{}}
-WSJSON
-    chmod 600 "$DHOME/.dsh/storages/workspace/workspace.json"
-    ok "default workspace.json created"
+    step "installing pnpm 10.34.9 from APK..."
+    mkdir -p "$ROOTFS/tmp" || die "cannot prepare pnpm staging directory"
+    stage=$(mktemp -d "$ROOTFS/tmp/dsh-pnpm.XXXXXX") || die "cannot stage pnpm"
+    archive="$stage/pnpm-10.34.9.tgz"
+    if ! cp "$TMP/pnpm-10.34.9.tgz" "$archive" ||
+       ! echo "f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32  $archive" | sha512sum -c -; then
+        rm -f "$archive"
+        rmdir "$stage"
+        die "bundled pnpm archive failed verification"
+    fi
+    if ! crun /usr/bin/npm install --global --prefix /usr --offline --ignore-scripts \
+        --no-audit --no-fund --loglevel=error "${archive#"$ROOTFS"}"; then
+        rm -f "$archive"
+        rmdir "$stage"
+        die "offline pnpm installation failed"
+    fi
+    rm -f "$archive"
+    rmdir "$stage"
+    version=$(crun /bin/sh -c 'cd / && pnpm --version') || die "pnpm not working"
+    ok "pnpm $version installed"
+}
+
+install_pnpm
+
+LEGACY=/data/data/com.termux/files
+OLD_DSH=$LEGACY/home/.dsh
+legacy_pids() {
+    for pid in $(pidof node); do
+        [ -r "/proc/$pid/cmdline" ] || continue
+        case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+            "$LEGACY/usr/bin/node "*"$LEGACY/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web "*|\
+            "$LEGACY/usr/bin/node $TMP/dsh-control.js "*) printf '%s\n' "$pid" ;;
+        esac
+    done
+}
+
+# Remove only the known Termux autostart entry from the boot directory.
+# Both generations use the same Web and control ports.
+legacy_boot=/data/adb/service.d/50-dsh.sh
+if [ -f "$legacy_boot" ] && grep -Fq "$TMP/dsh-web-boot.sh" "$legacy_boot"; then
+    legacy_backup=$(mktemp "$DH/50-dsh-termux.XXXXXX") || die "cannot back up Termux autostart"
+    mv "$legacy_boot" "$legacy_backup" || die "cannot retire Termux autostart"
+fi
+for pid in $(legacy_pids); do kill "$pid" 2>/dev/null || true; done
+for i in $(seq 1 10); do
+    [ -n "$(legacy_pids)" ] || break
+    sleep 1
+done
+[ -z "$(legacy_pids)" ] || die "Termux DSH did not stop"
+
+migration_needed() {
+    [ ! -f "$DHOME/.dsh/migrated-termux-v2" ] && {
+        [ -d "$OLD_DSH" ] || [ -f "$DHOME/.dsh/migrated" ] || [ -d "$DHOME/.dsh/sessions/--workspace--" ];
+    }
+}
+
+if migration_needed; then
+    step "migrating Termux workspaces and sessions..."
+    mkdir -p "$RUN" || die "cannot create service runtime directory"
+    # Hold the same lock used by Web startup while its store is changing.
+    (
+        umask 077
+        exec 9>"$RUN/web.lock" || exit 1
+        flock -x 9 9>&9 || exit 1
+        migration_needed || exit 0
+        : > "$RUN/hold" || exit 1
+        stop_chroot_services web || { echo '✗ 迁移前无法停止 DSH Web'; exit 1; }
+        is_mounted "$ROOTFS/root" || { echo '✗ DSH 数据目录未挂载'; exit 1; }
+        migration_dir=$(mktemp -d "$ROOTFS/tmp/dsh-migration.XXXXXX") || exit 1
+        cleanup_migration() {
+            if is_mounted "$migration_dir/source"; then
+                umount "$migration_dir/source" || return 1
+            fi
+            rm -f "$migration_dir/migrate.cjs"
+            rmdir "$migration_dir/source" "$migration_dir"
+        }
+        trap cleanup_migration EXIT
+        mkdir "$migration_dir/source" || exit 1
+        cp "$TMP/dsh-migrate.cjs" "$migration_dir/migrate.cjs" || exit 1
+        source_path=''
+        if [ -d "$OLD_DSH" ]; then
+            mount --bind "$OLD_DSH" "$migration_dir/source" || { echo '✗ 无法挂载 Termux 数据'; exit 1; }
+            remount_bind_readonly "$OLD_DSH" "$migration_dir/source" || { echo '✗ 无法将 Termux 数据挂载为只读'; exit 1; }
+            source_path="${migration_dir#"$ROOTFS"}/source"
+        fi
+        crun /usr/bin/node "${migration_dir#"$ROOTFS"}/migrate.cjs" "$source_path" /root/.dsh "$WS" 9>&- 2>&1 || exit 1
+    ) || die "Termux migration failed; see the install log and retry"
 fi
 
 # Cordis config patch
@@ -298,8 +401,11 @@ chmod 755 "$DHOME" "$DHOME/.dsh" 2>/dev/null
 mkdir -p "$BIN" "$RUN" 2>/dev/null
 
 # boot.sh (host-side): mounts + starts chroot services
-cat > "$BIN/boot.sh" <<'HOSTBOOT'
-#!/system/bin/sh
+{
+    printf '#!/system/bin/sh\n'
+    typeset -f is_mounted
+} > "$BIN/boot.sh"
+cat >> "$BIN/boot.sh" <<'HOSTBOOT'
 DH=/data/local/dsh
 DHOME=$DH/home
 ROOTFS=$DH/rootfs
@@ -317,18 +423,18 @@ command -v chroot >/dev/null 2>&1 && CH="chroot"
 crun() { $CH "$ROOTFS" /usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
 
 # Mount all
-mountpoint -q "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc"
-mountpoint -q "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev"
-mountpoint -q "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm"
-mountpoint -q "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys"
-mountpoint -q "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root"
-[ -d "$SYS_MOD/opt" ] && { mountpoint -q "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt"; }
+is_mounted "$ROOTFS/proc" 2>/dev/null || mount -t proc proc "$ROOTFS/proc"
+is_mounted "$ROOTFS/dev" 2>/dev/null || mount --bind /dev "$ROOTFS/dev"
+is_mounted "$ROOTFS/dev/shm" 2>/dev/null || mount -t tmpfs -o size=64m tmpfs "$ROOTFS/dev/shm"
+is_mounted "$ROOTFS/sys" 2>/dev/null || mount --bind /sys "$ROOTFS/sys"
+is_mounted "$ROOTFS/root" 2>/dev/null || mount --bind "$DHOME" "$ROOTFS/root"
+[ -d "$SYS_MOD/opt" ] && { is_mounted "$ROOTFS/opt" 2>/dev/null || mount --bind "$SYS_MOD/opt" "$ROOTFS/opt"; }
 
 # Workspace mount (清自引用后挂载)
 ws_link="$ROOTFS/data/dsh-workspace"
 [ -L "$ws_link" ] && rm -f "$ws_link" 2>/dev/null
 mkdir -p "$WS" "$ws_link" 2>/dev/null
-mountpoint -q "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || exit 1
+is_mounted "$ws_link" 2>/dev/null || mount --bind "$WS" "$ws_link" || exit 1
 
 # DNS
 primary=$(awk '$2=="00000000"{print $1; exit}' /proc/net/route 2>/dev/null)

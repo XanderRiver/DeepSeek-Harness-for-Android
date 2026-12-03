@@ -2,16 +2,11 @@ package com.dsh.launcher;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.DialogInterface;
 import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.method.ScrollingMovementMethod;
-import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -59,8 +54,15 @@ public class InstallerActivity extends Activity {
     TextView logView;
     ScrollView logScroll;
     Button actionButton;
-    TextView repairView;
-    LinearLayout centerBox;
+    Button repairView;
+    private LinearLayout root;
+    private TextView title;
+    private TextView subtitle;
+    private TextView logTitle;
+    private int statusColor = R.color.accent;
+    private AlertDialog confirmation;
+    private boolean confirmationInstall;
+    private boolean confirmationSecond;
 
     String suPath = null;
     boolean suMaster = false;
@@ -85,85 +87,109 @@ public class InstallerActivity extends Activity {
     }
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#F7F7F8"));
-        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+        root = LauncherUi.content(this);
+        title = LauncherUi.text(this, "DSH 安装管理", 26);
+        root.addView(title);
 
-        centerBox = new LinearLayout(this);
-        centerBox.setOrientation(LinearLayout.VERTICAL);
-        centerBox.setGravity(Gravity.CENTER);
-        centerBox.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        subtitle = LauncherUi.text(this, "DeepSeek Harness · Android", 12);
+        subtitle.setPadding(0, dp(4), 0, dp(20));
+        root.addView(subtitle);
 
-        TextView title = new TextView(this);
-        title.setText("DSH");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
-        title.setTextColor(Color.parseColor("#111114"));
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        centerBox.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("DeepSeek Harness · Android");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subtitle.setTextColor(Color.parseColor("#8A8A93"));
-        subtitle.setGravity(Gravity.CENTER);
-        subtitle.setPadding(0, dp(6), 0, dp(28));
-        centerBox.addView(subtitle);
-
-        statusView = new TextView(this);
-        statusView.setText("正在检测环境…");
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        statusView.setTextColor(Color.parseColor("#3C3C43"));
-        statusView.setGravity(Gravity.CENTER);
-        statusView.setPadding(dp(16), dp(12), dp(16), dp(12));
+        statusView = LauncherUi.text(this, "正在检测环境…", 15);
         statusView.setOnClickListener(new PanelClick(this));
-        centerBox.addView(statusView);
+        root.addView(statusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        actionButton = new Button(this);
-        actionButton.setText("检测中…");
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(0, dp(16), 0, 0);
+        actionButton = LauncherUi.button(this, "检测中…");
         actionButton.setEnabled(false);
-        actionButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        actionButton.setAllCaps(false);
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                dp(220), dp(56));
-        bp.topMargin = dp(14);
-        actionButton.setLayoutParams(bp);
         actionButton.setOnClickListener(new InstallerButton(this));
-        centerBox.addView(actionButton);
-
-        // 已安装时出现的修复入口：重跑一遍安装脚本，把服务脚本/补丁刷新到最新
-        repairView = new TextView(this);
-        repairView.setText("重新安装（修复）");
-        repairView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        repairView.setTextColor(Color.parseColor("#8A8A93"));
-        repairView.setGravity(Gravity.CENTER);
-        repairView.setPadding(0, dp(18), 0, 0);
+        actions.addView(actionButton, actionWeight());
+        repairView = LauncherUi.button(this, "重新安装（修复）");
         repairView.setVisibility(View.GONE);
         repairView.setOnClickListener(new RepairClick(this));
-        centerBox.addView(repairView);
+        actions.addView(repairView, actionWeight());
+        root.addView(actions);
 
-        root.addView(centerBox);
-
+        logTitle = LauncherUi.text(this, "日志", 12);
+        logTitle.setPadding(0, dp(22), 0, dp(6));
+        logTitle.setVisibility(View.GONE);
+        root.addView(logTitle);
         logScroll = new ScrollView(this);
         logScroll.setVisibility(View.GONE);
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        logScroll.setLayoutParams(sp);
-
-        logView = new TextView(this);
-        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        logView.setTextColor(Color.parseColor("#2A2A30"));
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setBackgroundColor(Color.parseColor("#FFFFFF"));
-        logView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        logView.setMovementMethod(new ScrollingMovementMethod());
+        logView = LauncherUi.logText(this, "");
         logView.setTextIsSelectable(true);
         logScroll.addView(logView);
-        root.addView(logScroll);
+        root.addView(logScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        applyColors();
         setContentView(root);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        applyColors();
+        if (confirmation != null && confirmation.isShowing()) {
+            confirmation.dismiss();
+            if (confirmationSecond) {
+                Confirms.second(this, confirmationInstall);
+            } else {
+                Confirms.first(this, confirmationInstall);
+            }
+        }
+    }
+
+    private LinearLayout.LayoutParams actionWeight() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        params.setMargins(dp(4), 0, dp(4), 0);
+        return params;
+    }
+
+    private void applyColors() {
+        LauncherUi.page(this, root);
+        title.setTextColor(getColor(R.color.text));
+        subtitle.setTextColor(getColor(R.color.muted));
+        LauncherUi.statusCard(statusView);
+        statusView.setTextColor(getColor(statusColor));
+        applyActionColors();
+        LauncherUi.buttonColors(repairView, R.color.surface, R.color.accent);
+        logTitle.setTextColor(getColor(R.color.muted));
+        LauncherUi.logCard(logScroll, logView);
+    }
+
+    void applyActionColors() {
+        if (mode == MODE_UNINSTALL) {
+            LauncherUi.buttonColors(actionButton, R.color.danger_surface, R.color.danger);
+        } else {
+            LauncherUi.buttonColors(actionButton, R.color.primary, R.color.on_primary);
+        }
+    }
+
+    void applyStatus(String text, int color) {
+        statusColor = color;
+        statusView.setText(text);
+        statusView.setTextColor(getColor(color));
+    }
+
+    void setLogVisibility(boolean show) {
+        int visibility = show ? View.VISIBLE : View.GONE;
+        logTitle.setVisibility(visibility);
+        logScroll.setVisibility(visibility);
+    }
+
+    void showConfirmation(AlertDialog dialog, boolean install, boolean second) {
+        confirmation = dialog;
+        confirmationInstall = install;
+        confirmationSecond = second;
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(
+                getColor(install ? R.color.accent : R.color.danger));
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(getColor(R.color.muted));
     }
 
     void showRepair(final boolean show) {
@@ -171,7 +197,7 @@ public class InstallerActivity extends Activity {
     }
 
     int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
+        return LauncherUi.dp(this, v);
     }
 
     void setStatus(String text, int color) {

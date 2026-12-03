@@ -2,7 +2,6 @@ package com.dsh.launcher;
 
 import android.app.AlertDialog;
 import android.content.DialogInterface;
-import android.graphics.Color;
 import android.util.Log;
 import android.view.View;
 
@@ -11,10 +10,10 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 
 final class Colors {
-    static final int NORMAL = Color.parseColor("#3C3C43");
-    static final int GREEN = Color.parseColor("#1E8E3E");
-    static final int AMBER = Color.parseColor("#B26A00");
-    static final int RED = Color.parseColor("#D93025");
+    static final int NORMAL = R.color.accent;
+    static final int GREEN = R.color.success;
+    static final int AMBER = R.color.warning;
+    static final int RED = R.color.danger;
 }
 
 class InstallerButton implements View.OnClickListener {
@@ -72,7 +71,6 @@ class RepairClick implements View.OnClickListener {
         if (act.isBusy() || act.suPath == null) {
             return;
         }
-        act.mode = InstallerActivity.MODE_INSTALL;
         Confirms.first(act, true);
     }
 }
@@ -107,9 +105,7 @@ final class Confirms {
         b.setPositiveButton("继续", new ConfirmFirst(act, install));
         b.setNegativeButton("取消", new CancelClick());
         b.setCancelable(true);
-        AlertDialog dlg = b.create();
-        dlg.setCanceledOnTouchOutside(false);
-        dlg.show();
+        act.showConfirmation(b.create(), install, false);
     }
 
     static void second(final InstallerActivity act, final boolean install) {
@@ -121,9 +117,7 @@ final class Confirms {
         b.setPositiveButton("确认执行", new ConfirmSecond(act, install));
         b.setNegativeButton("取消", new CancelClick());
         b.setCancelable(true);
-        AlertDialog dlg = b.create();
-        dlg.setCanceledOnTouchOutside(false);
-        dlg.show();
+        act.showConfirmation(b.create(), install, true);
     }
 }
 
@@ -299,14 +293,17 @@ class InstallTask extends Thread {
     }
 
     public void run() {
-        if (!act.writeAsset("dsh-install.sh", InstallerActivity.INSTALL_SH)) {
-            act.setStatus("无法释放安装脚本\n\n检查 root 是否已授权本应用", Colors.RED);
+        if (!act.writeAsset("dsh-migrate.cjs", InstallerActivity.TMP_DIR + "/dsh-migrate.cjs")
+                || !act.writeAsset("pnpm-10.34.9.tgz", InstallerActivity.TMP_DIR + "/pnpm-10.34.9.tgz")
+                || !act.writeAsset("dsh-install.sh", InstallerActivity.INSTALL_SH)) {
+            act.setStatus("无法释放安装资源\n\n检查 root 是否已授权本应用", Colors.RED);
             act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
             act.showRepair(false);
             act.showLog(true);
             return;
         }
-        boolean repair = act.installed;
+        boolean repair = act.installed && act.runSu("grep -qi '^ID=ubuntu$' " + InstallerActivity.ROOTFS_MARK
+                + " && echo UBUNTU").trim().equals("UBUNTU");
         if (!repair && !act.prepareRootfs()) {
             act.setStatus("Ubuntu 系统包不可用\n\n检查网络后再试", Colors.RED);
             act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
@@ -382,8 +379,7 @@ final class StatusPost implements Runnable {
     }
 
     public void run() {
-        act.statusView.setText(text);
-        act.statusView.setTextColor(color);
+        act.applyStatus(text, color);
     }
 }
 
@@ -404,6 +400,7 @@ final class ButtonPost implements Runnable {
         act.actionButton.setText(text);
         act.actionButton.setEnabled(enabled);
         act.mode = newMode;
+        act.applyActionColors();
     }
 }
 
@@ -417,19 +414,7 @@ final class LogShowPost implements Runnable {
     }
 
     public void run() {
-        act.logScroll.setVisibility(show ? View.VISIBLE : View.GONE);
-        android.widget.LinearLayout.LayoutParams p =
-                (android.widget.LinearLayout.LayoutParams) act.centerBox.getLayoutParams();
-        if (show) {
-            p.weight = 0f;
-            p.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
-            act.centerBox.setPadding(0, act.dp(12), 0, act.dp(12));
-        } else {
-            p.weight = 1f;
-            p.height = 0;
-            act.centerBox.setPadding(0, 0, 0, 0);
-        }
-        act.centerBox.setLayoutParams(p);
+        act.setLogVisibility(show);
     }
 }
 

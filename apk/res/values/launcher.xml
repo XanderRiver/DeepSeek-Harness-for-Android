@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page">#F7F7F9</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="secondary_surface">#E8EAF0</color>
+    <color name="text">#17181D</color>
+    <color name="muted">#545966</color>
+    <color name="accent">#2458B5</color>
+    <color name="primary">#2458B5</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="success">#196B36</color>
+    <color name="warning">#885000</color>
+    <color name="danger">#A92A33</color>
+    <color name="danger_surface">#FCE8E9</color>
+    <color name="ripple">#24000000</color>
+
+    <style name="LauncherTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/page</item>
+        <item name="android:statusBarColor">@color/page</item>
+        <item name="android:navigationBarColor">@color/page</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/accent</item>
+    </style>
+</resources>

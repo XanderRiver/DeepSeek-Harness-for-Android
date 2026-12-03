@@ -4,14 +4,11 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -44,78 +41,87 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#121214"));
-        root.setPadding(dp(20), dp(40), dp(20), dp(20));
+        buildUi("检测中…", "—");
+    }
 
-        TextView title = new TextView(this);
-        title.setText("DSH 启动器");
-        title.setTextSize(26);
-        title.setTextColor(Color.parseColor("#FFFFFF"));
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        CharSequence currentStatus = status.getText();
+        CharSequence currentLog = logView.getText();
+        ScrollView scroll = (ScrollView) logView.getParent();
+        int scrollY = scroll.getScrollY();
+        buildUi(currentStatus, currentLog);
+        ScrollView updatedScroll = (ScrollView) logView.getParent();
+        updatedScroll.post(new RestoreScroll(updatedScroll, scrollY));
+    }
+
+    private static final class RestoreScroll implements Runnable {
+        private final ScrollView scroll;
+        private final int position;
+
+        RestoreScroll(ScrollView scroll, int position) {
+            this.scroll = scroll;
+            this.position = position;
+        }
+
+        @Override
+        public void run() {
+            scroll.scrollTo(0, position);
+        }
+    }
+
+    private void buildUi(CharSequence currentStatus, CharSequence currentLog) {
+        LinearLayout root = LauncherUi.content(this);
+        LauncherUi.page(this, root);
+
+        TextView title = LauncherUi.text(this, "DSH 启动器", 26);
+        title.setTextColor(getColor(R.color.text));
         root.addView(title);
 
-        TextView sub = new TextView(this);
-        sub.setText("DeepSeek Harness · Android");
-        sub.setTextSize(12);
-        sub.setTextColor(Color.parseColor("#6B6B72"));
+        TextView sub = LauncherUi.text(this, "DeepSeek Harness · Android", 12);
+        sub.setTextColor(getColor(R.color.muted));
         sub.setPadding(0, dp(4), 0, dp(20));
         root.addView(sub);
 
-        status = new TextView(this);
-        status.setTextSize(15);
-        status.setTextColor(Color.parseColor("#8FD3FF"));
-        status.setPadding(dp(16), dp(16), dp(16), dp(16));
-        GradientDrawable card = new GradientDrawable();
-        card.setColor(Color.parseColor("#1C1C21"));
-        card.setCornerRadius(dp(14));
-        status.setBackground(card);
-        status.setText("检测中…");
+        status = LauncherUi.text(this, currentStatus, 15);
+        status.setTextColor(getColor(R.color.accent));
+        LauncherUi.statusCard(status);
         root.addView(status, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setPadding(0, dp(16), 0, 0);
-        row1.addView(makeBtn("启动", "#2D6BE4", "#FFFFFF", 1), weight());
-        row1.addView(makeBtn("停止", "#2A2A31", "#E0E0E4", 2), weight());
+        row1.addView(makeBtn("启动", R.color.primary, R.color.on_primary, 1), weight());
+        row1.addView(makeBtn("停止", R.color.secondary_surface, R.color.text, 2), weight());
         root.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setPadding(0, dp(10), 0, 0);
-        row2.addView(makeBtn("打开界面", "#1C1C21", "#8FD3FF", 3), weight());
-        row2.addView(makeBtn("复制链接", "#1C1C21", "#9A9AA2", 5), weight());
+        row2.addView(makeBtn("打开界面", R.color.surface, R.color.accent, 3), weight());
+        row2.addView(makeBtn("复制链接", R.color.surface, R.color.muted, 5), weight());
         root.addView(row2);
 
-        TextView logTitle = new TextView(this);
-        logTitle.setText("日志");
-        logTitle.setTextSize(12);
-        logTitle.setTextColor(Color.parseColor("#6B6B72"));
+        TextView logTitle = LauncherUi.text(this, "日志", 12);
+        logTitle.setTextColor(getColor(R.color.muted));
         logTitle.setPadding(0, dp(22), 0, dp(6));
         root.addView(logTitle);
 
-        ScrollView sv = new ScrollView(this);
-        logView = new TextView(this);
-        logView.setTextSize(10);
-        logView.setTextColor(Color.parseColor("#7D7D85"));
-        logView.setTypeface(Typeface.MONOSPACE);
-        logView.setText("—");
-        sv.addView(logView);
-        root.addView(sv, new LinearLayout.LayoutParams(
+        ScrollView scroll = new ScrollView(this);
+        logView = LauncherUi.logText(this, currentLog);
+        LauncherUi.logCard(scroll, logView);
+        scroll.addView(logView);
+        root.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView uninstall = new TextView(this);
-        uninstall.setText("卸载 DSH");
-        uninstall.setTextSize(12);
-        uninstall.setTextColor(Color.parseColor("#6B6B72"));
-        uninstall.setGravity(android.view.Gravity.CENTER);
-        uninstall.setPadding(0, dp(14), 0, dp(8));
+        TextView uninstall = LauncherUi.text(this, "卸载 DSH", 12);
+        uninstall.setTextColor(getColor(R.color.muted));
+        uninstall.setGravity(Gravity.CENTER);
+        uninstall.setMinHeight(dp(48));
         uninstall.setOnClickListener(new UninstallClick(this));
         root.addView(uninstall);
 
         setContentView(root);
-        doRefresh();
     }
 
     @Override
@@ -124,9 +130,8 @@ public class MainActivity extends Activity {
         doRefresh();
     }
 
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                getResources().getDisplayMetrics());
+    private int dp(int value) {
+        return LauncherUi.dp(this, value);
     }
 
     private LinearLayout.LayoutParams weight() {
@@ -136,19 +141,11 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    private Button makeBtn(String text, String bg, String fg, final int action) {
-        Button btn = new Button(this);
-        btn.setText(text);
-        btn.setTextSize(14);
-        btn.setTextColor(Color.parseColor(fg));
-        btn.setAllCaps(false);
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(Color.parseColor(bg));
-        g.setCornerRadius(dp(12));
-        btn.setBackground(g);
-        btn.setPadding(0, dp(13), 0, dp(13));
-        btn.setOnClickListener(new ButtonAction(this, action));
-        return btn;
+    private Button makeBtn(String text, int background, int foreground, int action) {
+        Button button = LauncherUi.button(this, text);
+        LauncherUi.buttonColors(button, background, foreground);
+        button.setOnClickListener(new ButtonAction(this, action));
+        return button;
     }
 
     void runAction(int action) {

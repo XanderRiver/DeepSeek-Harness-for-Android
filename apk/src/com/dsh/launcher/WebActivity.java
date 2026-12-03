@@ -1,9 +1,10 @@
 package com.dsh.launcher;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.Color;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -13,12 +14,18 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.MimeTypeMap;
 import android.widget.LinearLayout;
 import android.widget.Toast;
+
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 内置 WebView 打开 DSH 界面。
@@ -28,8 +35,11 @@ import android.widget.Toast;
 public class WebActivity extends Activity {
 
     static final String TAG = "DSHWEB";
+    private static final int PICK_FILES = 100;
 
+    private ValueCallback<Uri[]> fileSelection;
     WebView web;
+    private LinearLayout root;
     private String entryUrl;
     private boolean rendererLost;
 
@@ -46,9 +56,8 @@ public class WebActivity extends Activity {
         }
         entryUrl = url;
 
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#121214"));
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             WebView.setWebContentsDebuggingEnabled(true);
@@ -78,13 +87,24 @@ public class WebActivity extends Activity {
         web.setWebViewClient(new WebClient(this));
         web.setWebChromeClient(new ChromeClient(this));
         web.setOnLongClickListener(new LongClick(this));
-        web.setBackgroundColor(Color.parseColor("#121214"));
+        applyColors();
         web.loadUrl(url);
 
         root.addView(web, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
         web.postDelayed(new UrlWatch(this), 8000L);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        applyColors();
+    }
+
+    private void applyColors() {
+        LauncherUi.page(this, root);
+        web.setBackgroundColor(getColor(R.color.page));
     }
 
     /** 每次回到前台都对齐一次 token：服务重启后旧页面会 401（表现为「连接异常」）。 */
@@ -155,8 +175,77 @@ public class WebActivity extends Activity {
         super.onBackPressed();
     }
 
+    private void chooseFiles(ValueCallback<Uri[]> callback, WebChromeClient.FileChooserParams params) {
+        if (fileSelection != null) {
+            callback.onReceiveValue(null);
+            return;
+        }
+
+        Set<String> types = new LinkedHashSet<>();
+        for (String accept : params.getAcceptTypes()) {
+            for (String value : accept.split(",")) {
+                String type = value.trim().toLowerCase(Locale.ROOT);
+                if (type.startsWith(".")) {
+                    type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(type.substring(1));
+                }
+                if (type != null && type.contains("/")) {
+                    types.add(type);
+                }
+            }
+        }
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType(types.size() == 1 ? types.iterator().next() : "*/*");
+        if (types.size() > 1 && !types.contains("*/*")) {
+            picker.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+        }
+        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE);
+        fileSelection = callback;
+        try {
+            startActivityForResult(picker, PICK_FILES);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            finishFileSelection(null);
+            Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_FILES || fileSelection == null) {
+            return;
+        }
+        Set<Uri> files = new LinkedHashSet<>();
+        if (resultCode == RESULT_OK && data != null) {
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    addDocument(files, data.getClipData().getItemAt(i).getUri());
+                }
+            } else {
+                addDocument(files, data.getData());
+            }
+        }
+        finishFileSelection(files.isEmpty() ? null : files.toArray(new Uri[0]));
+    }
+
+    private static void addDocument(Set<Uri> files, Uri uri) {
+        if (uri != null && "content".equals(uri.getScheme())) {
+            files.add(uri);
+        }
+    }
+
+    private void finishFileSelection(Uri[] files) {
+        ValueCallback<Uri[]> callback = fileSelection;
+        fileSelection = null;
+        if (callback != null) {
+            callback.onReceiveValue(files);
+        }
+    }
+
     @Override
     protected void onDestroy() {
+        finishFileSelection(null);
         if (web != null) {
             web.stopLoading();
             web.loadUrl("about:blank");
@@ -212,6 +301,13 @@ public class WebActivity extends Activity {
 
         public ChromeClient(WebActivity a) {
             act = a;
+        }
+
+        @Override
+        public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                         FileChooserParams params) {
+            act.chooseFiles(callback, params);
+            return true;
         }
 
         @Override
