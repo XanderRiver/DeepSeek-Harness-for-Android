@@ -24,6 +24,8 @@
 - **已 root**：KernelSU / Magisk / APatch 任一
 - 能访问 Alpine 镜像与 npm registry（安装器会自动试 dl-cdn、清华、阿里三个源）
 
+不需要装 Termux。
+
 ## 安装
 
 1. 安装 `DSH-2.0.apk`，打开。

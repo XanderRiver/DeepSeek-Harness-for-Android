@@ -5,22 +5,33 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Message;
+import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.LinearLayout;
+import android.widget.Toast;
 
 /**
  * 内置 WebView 打开 DSH 界面。
- * 支持 window.open / target=_blank 弹窗（登录页走这里），以及外部 scheme 跳转。
+ * 支持 window.open / target=_blank 弹窗（登录页走这里）、外部 scheme 跳转；
+ * 渲染进程挂掉时自动重载一次，再挂就退回系统浏览器。
  */
 public class WebActivity extends Activity {
 
+    static final String TAG = "DSHWEB";
+
     private WebView web;
+    private String entryUrl;
+    private boolean rendererLost;
 
     static boolean isHttp(String u) {
         return u != null && (u.startsWith("http://") || u.startsWith("https://"));
@@ -33,10 +44,15 @@ public class WebActivity extends Activity {
         if (url == null || !url.startsWith("http")) {
             url = "http://127.0.0.1:" + MainActivity.DEFAULT_PORT + "/";
         }
+        entryUrl = url;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#121214"));
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
 
         web = new WebView(this);
         WebSettings s = web.getSettings();
@@ -45,7 +61,7 @@ public class WebActivity extends Activity {
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
-        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setSupportZoom(false);
@@ -55,8 +71,13 @@ public class WebActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setUserAgentString(s.getUserAgentString() + " DSHLauncher/1.0");
 
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(web, true);
+
         web.setWebViewClient(new WebClient(this));
         web.setWebChromeClient(new ChromeClient(this));
+        web.setOnLongClickListener(new LongClick(this));
         web.setBackgroundColor(Color.parseColor("#121214"));
         web.loadUrl(url);
 
@@ -81,6 +102,23 @@ public class WebActivity extends Activity {
         if (web != null && isHttp(url)) {
             web.loadUrl(url);
         }
+    }
+
+    /** 渲染进程挂掉：先重载一次，再挂就交给系统浏览器。 */
+    void onRendererGone() {
+        if (!rendererLost) {
+            rendererLost = true;
+            Log.i(TAG, "renderer gone, reloading");
+            Toast.makeText(this, "页面渲染进程重启，正在重新载入…", Toast.LENGTH_SHORT).show();
+            if (web != null) {
+                web.loadUrl(entryUrl);
+            }
+            return;
+        }
+        Log.i(TAG, "renderer gone twice, fallback to browser");
+        Toast.makeText(this, "内置浏览器反复崩溃，改用系统浏览器打开", Toast.LENGTH_LONG).show();
+        openExternal(entryUrl);
+        finish();
     }
 
     @Override
@@ -119,6 +157,28 @@ public class WebActivity extends Activity {
             act.openExternal(url);
             return true;
         }
+
+        @Override
+        public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+            act.onRendererGone();
+            return true;
+        }
+    }
+
+    /** 长按页面：用系统浏览器打开当前地址。 */
+    public static class LongClick implements View.OnLongClickListener {
+        private final WebActivity act;
+
+        public LongClick(WebActivity a) {
+            act = a;
+        }
+
+        @Override
+        public boolean onLongClick(View v) {
+            String u = act.web == null ? null : act.web.getUrl();
+            act.openExternal(u == null ? act.entryUrl : u);
+            return true;
+        }
     }
 
     /** 拦截 window.open：把弹窗地址接回主 WebView，避免白屏。 */
@@ -138,6 +198,13 @@ public class WebActivity extends Activity {
             WebView.WebViewTransport t = (WebView.WebViewTransport) resultMsg.obj;
             t.setWebView(tmp);
             resultMsg.sendToTarget();
+            return true;
+        }
+
+        @Override
+        public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
+            Log.i(TAG, "console " + m.messageLevel() + ": " + m.message()
+                    + " @" + m.sourceId() + ":" + m.lineNumber());
             return true;
         }
     }

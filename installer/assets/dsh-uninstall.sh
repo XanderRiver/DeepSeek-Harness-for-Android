@@ -33,7 +33,7 @@ for round in 1 2 3; do
         [ -r "$p/cmdline" ] || continue
         CMD=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
         case "$CMD" in
-            *dsh/lib/bin.js*|*dsh-control.js*|*control.js*|*ROOTFS*alpine*|*"$ROOTFS"*)
+            *dsh/lib/bin.js*|*dsh-control.js*|*control.js*|*watchdog.sh*|*ROOTFS*alpine*|*"$ROOTFS"*)
                 PID=${p#/proc/}
                 [ "$PID" = "$$" ] && continue
                 kill -9 "$PID" 2>/dev/null
@@ -99,7 +99,7 @@ for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     CMD=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
     case "$CMD" in
-        *dsh/lib/bin.js*|*control.js*) LEFT="$LEFT pid${p#/proc/}" ;;
+        *dsh/lib/bin.js*|*control.js*|*watchdog.sh*) LEFT="$LEFT pid${p#/proc/}" ;;
     esac
 done
 

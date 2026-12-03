@@ -68,6 +68,34 @@ crun() {
     $CHROOT "$ROOTFS" /bin/sh -c 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export HOME=/root; export LANG=C.UTF-8; exec "$@"' sh "$@"
 }
 
+# ---------- 诊断模式 ----------
+# 触碰 /data/local/tmp/dsh-diag-only 后，安装脚本只导出运行时信息就退出，
+# 便于在没有 root shell 的环境里排查「web 起不来 / 起完又没了」。
+if [ -f "$TMP/dsh-diag-only" ]; then
+    step "诊断模式"
+    DIAG="$TMP/dsh-diag.txt"
+    : > "$DIAG"
+    {
+        echo "== date =="; date
+        echo "== load =="; cat /proc/loadavg 2>&1
+        echo "== mem =="; head -5 /proc/meminfo 2>&1
+        echo "== ports =="; (netstat -tln 2>/dev/null || true) | grep -E ':6361[56]' || echo none
+        echo "== procs =="; (ps -A 2>/dev/null || true) | grep -E 'node|dsh' | head -20
+        echo "== mounts =="; (mount 2>/dev/null || true) | grep -E 'dsh-workspace|rootfs/(proc|dev|sys|root)' | head -20
+        echo "== df =="; df -h /data 2>/dev/null | tail -2
+        echo "== node =="; crun /usr/bin/node -v 2>&1
+        echo "== run dir =="; ls -la "$RUN" 2>&1
+        echo "== web.log tail =="; tail -150 "$RUN/web.log" 2>&1
+        echo "== control.log tail =="; tail -40 "$RUN/control.log" 2>&1
+        echo "== boot.txt =="; tail -40 "$TMP/dsh-boot.txt" 2>&1
+        echo "== profile =="; ls -la "$DHOME/.dsh/profiles/web" 2>&1
+    } >> "$DIAG" 2>&1
+    chmod 666 "$DIAG" 2>/dev/null
+    ok "诊断已写入 $DIAG"
+    echo "__DSH_DONE__ 0"
+    exit 0
+fi
+
 step "准备目录"
 mkdir -p "$DH" "$DHOME" "$BIN" "$RUN" "$WS" "$ROOTFS"
 chmod 755 "$DH" "$DHOME" "$BIN" "$RUN" "$WS"
@@ -389,6 +417,8 @@ chmod 666 /data/local/tmp/dsh-boot.txt 2>/dev/null
 
 export HOME=/root
 export DSH_HOME=/root/.dsh
+# 手动/自动拉起都清掉「暂停自动拉起」标记
+rm -f "$DHOME/.dsh-run/hold" 2>/dev/null
 exec $CHROOT "$ROOTFS" /bin/sh /root/boot.sh "$@"
 HOSTBOOT
 
@@ -402,6 +432,9 @@ elif [ -x /data/adb/ksu/bin/busybox ]; then CHROOT="/data/adb/ksu/bin/busybox ch
 elif [ -x /system/xbin/busybox ]; then CHROOT="/system/xbin/busybox chroot"
 fi
 [ -n "$CHROOT" ] || exit 1
+# 用户主动停止：留下 hold 标记，看门狗 5 分钟内不会把它拉起来
+mkdir -p "$DH/home/.dsh-run" 2>/dev/null
+date +%s > "$DH/home/.dsh-run/hold" 2>/dev/null
 $CHROOT "$ROOTFS" /bin/sh /root/stop.sh
 HOSTSTOP
 
@@ -457,7 +490,49 @@ chmod 666 "$RUN/control.log" "$RUN/control.pid" 2>/dev/null
 echo "CONTROL_STARTED"
 HOSTCTL
 
-chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh"
+# 看门狗：dsh web 被系统杀掉（内存吃紧时很常见）自动拉起，
+# 控制服务自己挂了也补一刀；用户主动「停止」后 5 分钟内不打扰。
+cat > "$BIN/watchdog.sh" <<'HOSTDOG'
+#!/system/bin/sh
+DH=/data/local/dsh
+DHOME=$DH/home
+RUN=$DHOME/.dsh-run
+BIN=$DH/bin
+mkdir -p "$RUN" 2>/dev/null
+while :; do
+    sleep 30
+    if [ -f "$RUN/hold" ]; then
+        NOW=$(date +%s 2>/dev/null || echo 0)
+        HOLD=$(cat "$RUN/hold" 2>/dev/null || echo 0)
+        if [ "$NOW" -gt 0 ] 2>/dev/null && [ "$HOLD" -gt 0 ] 2>/dev/null; then
+            [ $((NOW - HOLD)) -lt 300 ] && continue
+        else
+            continue
+        fi
+        rm -f "$RUN/hold" 2>/dev/null
+    fi
+    if ! netstat -tln 2>/dev/null | grep -q ':63615 '; then
+        echo "[$(date)] web 掉线，重新拉起" >> "$RUN/watchdog.log" 2>&1
+        sh "$BIN/boot.sh" >> "$RUN/watchdog.log" 2>&1
+    fi
+    if ! netstat -tln 2>/dev/null | grep -q ':63616 '; then
+        echo "[$(date)] 控制服务掉线，重新拉起" >> "$RUN/watchdog.log" 2>&1
+        sh "$BIN/start-control.sh" >> "$RUN/watchdog.log" 2>&1
+    fi
+done
+HOSTDOG
+
+cat > "$BIN/start-watchdog.sh" <<'HOSTDOGSTART'
+#!/system/bin/sh
+BIN=/data/local/dsh/bin
+if ps -A 2>/dev/null | grep -q 'watchdog\.sh'; then
+    exit 0
+fi
+setsid sh "$BIN/watchdog.sh" >/dev/null 2>&1 < /dev/null &
+echo "WATCHDOG_STARTED"
+HOSTDOGSTART
+
+chmod 755 "$BIN/boot.sh" "$BIN/stop.sh" "$BIN/start-control.sh" "$BIN/watchdog.sh" "$BIN/start-watchdog.sh"
 
 # chroot 内：启动 / 停止
 cat > "$DHOME/boot.sh" <<'INBOOT'
@@ -496,8 +571,15 @@ sleep 1
 cd /data/dsh-workspace || exit 1
 LAUNCH=setsid
 command -v setsid >/dev/null 2>&1 || LAUNCH=
-$LAUNCH /usr/bin/node "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
+# 老版本不限堆，长时间跑会把设备内存吃满被 lmkd 干掉；限一下最稳。
+$LAUNCH /usr/bin/node --max-old-space-size=768 "$DJS" --profile web --host "$HOST" --port "$PORT" --no-open >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDF"
+# 内存紧张时 lmkd 会挑大个子开刀；-1000 让它优先杀别人
+sleep 1
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'dsh/lib/bin.js' && echo -1000 > "$p/oom_score_adj" 2>/dev/null
+done
 
 # 控制服务（启动器唯一通道 63616）：不在线就顺手拉起。
 # 已经在跑时绝不能重启它——从控制服务发起的 /start 会把正在处理请求的自己杀掉。
@@ -506,6 +588,11 @@ if ! /usr/bin/node -e "const n=require('net');const s=n.connect(63616,'127.0.0.1
         $LAUNCH /usr/bin/node /root/control.js >> "$RUN/control.log" 2>&1 < /dev/null &
     fi
 fi
+sleep 1
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q 'control\.js' && echo -1000 > "$p/oom_score_adj" 2>/dev/null
+done
 
 chmod 666 "$LOG" "$PIDF" 2>/dev/null
 
@@ -688,6 +775,7 @@ cat > /data/adb/service.d/50-dsh.sh <<ATSEOF
 sleep 25
 sh $BIN/start-control.sh
 sh $BIN/boot.sh
+sh $BIN/start-watchdog.sh
 ATSEOF
 chmod 755 /data/adb/service.d/50-dsh.sh
 rm -f /data/adb/service.d/99-dsh-web.sh
@@ -696,12 +784,14 @@ ok "自启已写入"
 step "启动服务"
 sh "$BIN/start-control.sh"
 sh "$BIN/boot.sh" 2>&1 | tail -6
+sh "$BIN/start-watchdog.sh"
 
 step "校验"
 if crun /usr/bin/node -e "const n=require('net');const s=n.connect(63615,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
     ok "DSH web 正在监听 63615"
 else
-    warn "DSH web 未监听，请查看 $RUN/web.log"
+    warn "DSH web 未监听，末尾附 web.log"
+    tail -40 "$RUN/web.log" 2>&1 | sed 's/^/  | /'
 fi
 
 chmod 666 "$RUN"/* 2>/dev/null
