@@ -1,9 +1,13 @@
 #!/system/bin/sh
 # dsh-skip-sensitive: chroot 内部路径
-# DeepSeek Harness for Android — Installer Script v3.0 (Ubuntu/glibc)
-# Alpine musl → Ubuntu 24.04 glibc + 官方 Node.js (解决 SEGV)
+# DeepSeek Harness for Android — Installer Script v3.1 (Ubuntu/glibc)
+# 固定的运行时版本随 APK 发布；安装和升级使用同一组精确版本。
 
 set -euo pipefail
+
+DSH_VERSION=0.4.0-rc.1
+NODE_MAJOR=24
+NODE_MIN=24.22.3
 
 DH=/data/local/dsh
 ROOTFS=$DH/rootfs
@@ -154,6 +158,28 @@ stop_chroot_services() {
     [ -z "$(chroot_service_pids "$1")" ]
 }
 
+# 升级前同时暂停 watchdog、控制服务和 Web。hold 会让 watchdog 不拉起 Web，
+# 但不会阻止它重启控制服务，所以必须先停 watchdog。
+pause_dsh_for_upgrade() {
+    mkdir -p "$RUN" || return 1
+    date +%s > "$RUN/hold" || return 1
+    local pid cmd round found
+    for round in 1 2; do
+        found=0
+        for pid in /proc/[0-9]*; do
+            [ -r "$pid/cmdline" ] || continue
+            cmd=$(tr '\0' ' ' < "$pid/cmdline" 2>/dev/null) || continue
+            case "$cmd" in
+                *"$BIN/watchdog.sh"*)
+                    kill "${pid#/proc/}" 2>/dev/null && found=1
+                    ;;
+            esac
+        done
+        [ "$found" = 1 ] && sleep 1 || break
+    done
+    stop_chroot_services all
+}
+
 install_runtime() {
 # 检查或准备 rootfs
 if is_ubuntu_rootfs; then
@@ -207,9 +233,9 @@ crun /usr/bin/apt-get update -qq || die "apt update failed"
 step "installing Node.js and tools..."
 crun /usr/bin/apt-get install -y --no-install-recommends ca-certificates curl gpg || die "failed to install curl+gpg"
 
-# NodeSource Node.js 22.x setup
+# NodeSource Node.js 24.x setup（DSH 0.4 要求 Node.js ^24.22.3）
 step "configuring NodeSource repository..."
-crun /bin/bash -c 'curl -fsSL https://deb.nodesource.com/setup_22.x | bash -' || die "NodeSource setup failed"
+crun /bin/bash -c "curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash -" || die "NodeSource setup failed"
 
 crun /usr/bin/apt-get install -y --no-install-recommends nodejs git ripgrep fd-find || die "failed to install packages"
 
@@ -218,7 +244,13 @@ crun /usr/bin/apt-get install -y --no-install-recommends nodejs git ripgrep fd-f
 
 crun /usr/bin/node --version || die "node not working"
 crun /usr/bin/npm --version || die "npm not working"
-ok "Node.js $(crun /usr/bin/node --version) installed"
+crun /usr/bin/node -e '
+const [major, minor, patch] = process.versions.node.split(".").map(Number);
+const [needMajor, needMinor, needPatch] = process.argv[1].split(".").map(Number);
+const ok = major > needMajor || (major === needMajor && (minor > needMinor || (minor === needMinor && patch >= needPatch)));
+process.exit(ok ? 0 : 1);
+' "$NODE_MIN" || die "Node.js $(crun /usr/bin/node --version) is older than required v$NODE_MIN"
+ok "Node.js $(crun /usr/bin/node --version) installed (requires >= v$NODE_MIN)"
 
 # 网络检查（用于诊断）
 step "testing network..."
@@ -234,21 +266,25 @@ setTimeout(()=>process.exit(1),5000);
 NETCK
 crun /usr/bin/node /root/netcheck.js 2>&1 | grep -q '✓' && ok "network OK" || warn "network test failed (will retry with mirror)"
 
-# 安装 DSH
-step "installing DSH..."
+# 安装 APK 固定的 DSH 版本。两个源都只安装精确版本，避免 --repair 意外升级。
+step "installing DSH $DSH_VERSION..."
 NPMOPTS="i -g --prefix /usr --ignore-scripts --no-audit --no-fund --loglevel=error --fetch-timeout=60000 --fetch-retries=2"
 
 # Try npmmirror first
-if crun /usr/bin/npm $NPMOPTS --registry=https://registry.npmmirror.com @deepseek-ai/dsh@0.2.2-rc.5 2>&1; then
-    ok "DSH installed (npmmirror)"
-elif crun /usr/bin/npm $NPMOPTS @deepseek-ai/dsh@latest 2>&1; then
-    ok "DSH installed (npm official)"
+if crun /usr/bin/npm $NPMOPTS --registry=https://registry.npmmirror.com "@deepseek-ai/dsh@$DSH_VERSION" 2>&1; then
+    ok "DSH $DSH_VERSION installed (npmmirror)"
+elif crun /usr/bin/npm $NPMOPTS --registry=https://registry.npmjs.org/ "@deepseek-ai/dsh@$DSH_VERSION" 2>&1; then
+    ok "DSH $DSH_VERSION installed (npm official)"
 else
-    die "DSH installation failed"
+    die "DSH $DSH_VERSION installation failed"
 fi
 
 [ -f "$DSH_BIN" ] || die "DSH not found at $DSH_BIN"
-ok "DSH binaries present"
+installed_version=$(crun /usr/bin/node -p "require('/usr/lib/node_modules/@deepseek-ai/dsh/package.json').version") \
+    || die "cannot read installed DSH version"
+[ "$installed_version" = "$DSH_VERSION" ] \
+    || die "DSH version mismatch: expected $DSH_VERSION, got $installed_version"
+ok "DSH v$installed_version verified"
 }
 
 if [ "${1:-}" = "--repair" ]; then
@@ -256,6 +292,20 @@ if [ "${1:-}" = "--repair" ]; then
         || die "no working Ubuntu DSH installation to repair"
     step "repairing installed DSH services"
     mount_all
+elif [ "${1:-}" = "--upgrade" ]; then
+    # 旧版 Alpine 安装也走这里：暂停旧服务后由 install_runtime 换成 Ubuntu，
+    # 保留外部 home 与工作区。Ubuntu 安装则直接复用原 rootfs。
+    [ -x "$ROOTFS/bin/sh" ] && [ -f "$DSH_BIN" ] \
+        || die "no existing DSH installation to upgrade"
+    if is_ubuntu_rootfs; then
+        [ -x "$ROOTFS/usr/bin/node" ] || die "installed Ubuntu runtime is missing Node.js"
+    fi
+    step "pausing installed DSH services..."
+    pause_dsh_for_upgrade || die "failed to pause DSH services; retry from the launcher"
+    ok "DSH services paused; data and profiles are kept"
+    install_runtime
+elif [ -n "${1:-}" ]; then
+    die "unknown installer option: $1"
 else
     install_runtime
 fi

@@ -8,12 +8,101 @@ import android.view.View;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.math.BigInteger;
 
 final class Colors {
     static final int NORMAL = R.color.accent;
     static final int GREEN = R.color.success;
     static final int AMBER = R.color.warning;
     static final int RED = R.color.danger;
+}
+
+final class Versions {
+    private Versions() {
+    }
+
+    /** 比较 SemVer 2.0 优先级（忽略构建元数据）；仅用于决定是否提示升级。 */
+    static boolean isOlder(String installed, String target) {
+        return compare(installed, target) < 0;
+    }
+
+    static int compare(String left, String right) {
+        String a = normalize(left);
+        String b = normalize(right);
+        if (a.isEmpty() || b.isEmpty()) {
+            return 0;
+        }
+        int ha = a.indexOf('-');
+        int hb = b.indexOf('-');
+        String coreA = ha < 0 ? a : a.substring(0, ha);
+        String coreB = hb < 0 ? b : b.substring(0, hb);
+        String[] x = coreA.split("\\.", -1);
+        String[] y = coreB.split("\\.", -1);
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            BigInteger nx = i < x.length ? number(x[i]) : BigInteger.ZERO;
+            BigInteger ny = i < y.length ? number(y[i]) : BigInteger.ZERO;
+            int c = nx.compareTo(ny);
+            if (c != 0) {
+                return c;
+            }
+        }
+        if (ha < 0 || hb < 0) {
+            return ha < 0 ? (hb < 0 ? 0 : 1) : -1;
+        }
+        String[] px = a.substring(ha + 1).split("\\.", -1);
+        String[] py = b.substring(hb + 1).split("\\.", -1);
+        for (int i = 0; i < Math.max(px.length, py.length); i++) {
+            if (i >= px.length) {
+                return -1;
+            }
+            if (i >= py.length) {
+                return 1;
+            }
+            boolean dx = digits(px[i]);
+            boolean dy = digits(py[i]);
+            int c;
+            if (dx && dy) {
+                c = new BigInteger(px[i]).compareTo(new BigInteger(py[i]));
+            } else if (dx != dy) {
+                c = dx ? -1 : 1;
+            } else {
+                c = px[i].compareTo(py[i]);
+            }
+            if (c != 0) {
+                return c;
+            }
+        }
+        return 0;
+    }
+
+    private static String normalize(String s) {
+        String v = s == null ? "" : s.trim();
+        if (v.startsWith("v") || v.startsWith("V")) {
+            v = v.substring(1);
+        }
+        int plus = v.indexOf('+');
+        return plus < 0 ? v : v.substring(0, plus);
+    }
+
+    private static BigInteger number(String s) {
+        try {
+            return new BigInteger(s);
+        } catch (NumberFormatException e) {
+            return BigInteger.ZERO;
+        }
+    }
+
+    private static boolean digits(String s) {
+        if (s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 class InstallerButton implements View.OnClickListener {
@@ -31,7 +120,7 @@ class InstallerButton implements View.OnClickListener {
             act.setStatus("未获得 root 权限", Colors.RED);
             return;
         }
-        if (act.mode == InstallerActivity.MODE_INSTALL) {
+        if (act.mode == InstallerActivity.MODE_INSTALL || act.mode == InstallerActivity.MODE_UPGRADE) {
             Confirms.first(act, true);
         } else if (act.mode == InstallerActivity.MODE_UNINSTALL) {
             Confirms.first(act, false);
@@ -71,7 +160,7 @@ class RepairClick implements View.OnClickListener {
         if (act.isBusy() || act.suPath == null) {
             return;
         }
-        Confirms.first(act, true);
+        Confirms.first(act, act.mode != InstallerActivity.MODE_UPGRADE);
     }
 }
 
@@ -85,32 +174,37 @@ class RepairVisibilityPost implements Runnable {
     }
 
     public void run() {
-        if (act.repairView != null) {
-            act.repairView.setVisibility(show ? View.VISIBLE : View.GONE);
-        }
+        act.setSecondaryVisible(show);
     }
 }
 
 final class Confirms {
 
     static void first(InstallerActivity act, boolean install) {
-        boolean repair = install && act.installed;
-        String title = repair ? "修复 DSH" : install ? "安装 DSH" : "卸载 DSH";
-        String message = repair
-                ? "将刷新并重启 DSH 服务，保留已安装的运行环境、登录状态、会话和工作区。\n\n继续？"
-                : install
-                    ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
-                    : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？";
+        boolean upgrade = install && act.needsUpgrade();
+        boolean repair = install && act.installed && !upgrade;
+        String title = upgrade ? "升级 DSH" : repair ? "修复 DSH" : install ? "安装 DSH" : "卸载 DSH";
+        String message = upgrade
+                ? "将把 DSH 从 v" + act.installedVersion + " 升级到 v" + InstallerActivity.DSH_VERSION
+                    + "，并更新 Node.js 运行环境。\n\n需要联网下载运行环境和依赖，期间服务会暂停；登录状态、会话和工作区会保留。\n\n继续？"
+                : repair
+                    ? "将刷新并重启 DSH 服务，保留已安装的运行环境、登录状态、会话和工作区。\n\n继续？"
+                    : install
+                        ? "将安装 Node.js、npm、DSH 本体及其依赖。\n\n需要联网，首次安装约需数分钟，期间请保持屏幕常亮。\n\n继续？"
+                        : "将删除 DSH 本体、配置、登录状态、会话数据与工作区目录。\n\n运行环境会保留，重装时可直接复用。\n\n操作不可恢复，继续？";
         Dialog dialog = LauncherUi.confirmation(act, title, message, "继续", !install,
                 new ConfirmFirst(act, install));
         act.showConfirmation(dialog, install, false);
     }
 
     static void second(InstallerActivity act, boolean install) {
-        String message = install
-                ? "即将以 root 身份写入应用私有目录、设置权限并启动后台服务。\n\n确认执行？"
-                : "即将以 root 身份删除 DSH 全部文件并移除开机自启。\n\n确认执行？";
-        Dialog dialog = LauncherUi.confirmation(act, "最后确认", message, "确认执行", !install,
+        boolean upgrade = install && act.needsUpgrade();
+        String message = upgrade
+                ? "即将以 root 身份更新运行环境和 DSH，完成后重启后台服务。\n\n确认执行？"
+                : install
+                    ? "即将以 root 身份写入应用私有目录、设置权限并启动后台服务。\n\n确认执行？"
+                    : "即将以 root 身份删除 DSH 全部文件并移除开机自启。\n\n确认执行？";
+        Dialog dialog = LauncherUi.confirmation(act, upgrade ? "最后确认升级" : "最后确认", message, "确认执行", !install,
                 new ConfirmSecond(act, install));
         act.showConfirmation(dialog, install, true);
     }
@@ -244,21 +338,33 @@ class DetectTask extends Thread {
 
         if (res.contains("DSH_PRESENT")) {
             act.installed = true;
-            if (!act.panelMode) {
-                String status = MainActivity.api(act, "/status");
-                if (!status.contains("\"running\"")) {
-                    String recovery = InstallerActivity.DSH_ROOT + "/bin/ensure-control.sh";
-                    act.runSu("if [ -x " + recovery + " ]; then sh " + recovery + "; fi");
-                }
-                act.openPanel();
-                return;
-            }
             String raw = act.runSu("cat " + InstallerActivity.DSH_PKG + " 2>/dev/null");
             String v = "";
             java.util.regex.Matcher m = java.util.regex.Pattern
                     .compile("\"version\"\\s*:\\s*\"([^\"]+)\"").matcher(raw);
             if (m.find()) {
                 v = m.group(1);
+            }
+            act.installedVersion = v;
+            act.updateAvailable = !v.isEmpty() && Versions.isOlder(v, InstallerActivity.DSH_VERSION);
+            if (!act.panelMode) {
+                String status = MainActivity.api(act, "/status");
+                if (!status.contains("\"running\"")) {
+                    String recovery = InstallerActivity.DSH_ROOT + "/bin/ensure-control.sh";
+                    act.runSu("if [ -x " + recovery + " ]; then sh " + recovery + "; fi");
+                }
+                if (!act.updateAvailable) {
+                    act.openPanel();
+                    return;
+                }
+            }
+            if (act.updateAvailable) {
+                act.setStatus("发现 DSH 更新\n\n已安装  ·  v" + v + "\n新版 APK  ·  v"
+                        + InstallerActivity.DSH_VERSION
+                        + "\n\n升级需要联网；保留登录状态、会话和工作区。", Colors.AMBER);
+                act.setButton("升级 DSH", true, InstallerActivity.MODE_UPGRADE);
+                act.showRepair(true);
+                return;
             }
             act.setStatus("DSH 已安装" + (v.isEmpty() ? "" : "  ·  v" + v)
                     + "\n\nroot 权限正常，可以卸载", Colors.GREEN);
@@ -281,34 +387,45 @@ class InstallTask extends Thread {
     }
 
     public void run() {
+        boolean upgrading = act.needsUpgrade();
         if (!act.writeAsset("dsh-migrate.cjs", InstallerActivity.TMP_DIR + "/dsh-migrate.cjs")
                 || !act.writeAsset("pnpm-10.34.9.tgz", InstallerActivity.TMP_DIR + "/pnpm-10.34.9.tgz")
                 || !act.writeAsset("dsh-install.sh", InstallerActivity.INSTALL_SH)) {
-            act.setStatus("无法释放安装资源\n\n检查 root 是否已授权本应用", Colors.RED);
-            act.setButton("安装", true, InstallerActivity.MODE_INSTALL);
-            act.showRepair(false);
+            act.setStatus(upgrading ? "无法释放升级资源\n\n检查 root 是否已授权本应用"
+                    : "无法释放安装资源\n\n检查 root 是否已授权本应用", Colors.RED);
+            act.setButton(upgrading ? "重试升级" : "安装", true,
+                    upgrading ? InstallerActivity.MODE_UPGRADE : InstallerActivity.MODE_INSTALL);
+            act.showRepair(upgrading);
             act.showLog(true);
             return;
         }
-        boolean repair = act.installed && act.runSu("grep -qi '^ID=ubuntu$' " + InstallerActivity.ROOTFS_MARK
+        boolean ubuntu = act.installed && act.runSu("grep -qi '^ID=ubuntu$' " + InstallerActivity.ROOTFS_MARK
                 + " && echo UBUNTU").trim().equals("UBUNTU");
-        if (!repair && !act.prepareRootfs()) {
+        if (!ubuntu && !act.prepareRootfs()) {
             act.setStatus("Ubuntu 系统包不可用\n\n检查网络后再试", Colors.RED);
-            act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
+            act.setButton(upgrading ? "重试升级" : "重新安装", true,
+                    upgrading ? InstallerActivity.MODE_UPGRADE : InstallerActivity.MODE_INSTALL);
             return;
         }
-        String command = "sh " + InstallerActivity.INSTALL_SH + (repair ? " --repair" : "");
+        String command = "sh " + InstallerActivity.INSTALL_SH
+                + (upgrading ? " --upgrade" : ubuntu ? " --repair" : "");
         int code = ScriptRunner.run(act, command, InstallerActivity.LOG_INSTALL);
 
         boolean present = act.runSu("test -f " + InstallerActivity.DSH_JS + " && echo DSH_PRESENT").contains("DSH_PRESENT");
         if (code == 0 && present) {
-            act.setStatus("安装完成\n\n正在进入启动器…", Colors.GREEN);
+            if (upgrading) {
+                act.markUpdated();
+            }
+            act.setStatus(upgrading ? "升级完成\n\n正在进入启动器…" : "安装完成\n\n正在进入启动器…", Colors.GREEN);
             act.setButton("卸载", true, InstallerActivity.MODE_UNINSTALL);
             act.showRepair(true);
             act.ui.postDelayed(new JumpPost(act), 1200L);
         } else {
-            act.setStatus("安装未完成（退出码 " + code + "）\n\n请查看下方日志定位原因", Colors.RED);
-            act.setButton("重新安装", true, InstallerActivity.MODE_INSTALL);
+            act.setStatus((upgrading ? "升级未完成" : "安装未完成") + "（退出码 " + code
+                    + "）\n\n请查看下方日志定位原因", Colors.RED);
+            act.setButton(upgrading ? "重试升级" : "重新安装", true,
+                    upgrading ? InstallerActivity.MODE_UPGRADE : InstallerActivity.MODE_INSTALL);
+            act.showRepair(true);
         }
     }
 }
@@ -389,6 +506,7 @@ final class ButtonPost implements Runnable {
         act.actionButton.setEnabled(enabled);
         act.mode = newMode;
         act.applyActionColors();
+        act.syncSecondary();
     }
 }
 

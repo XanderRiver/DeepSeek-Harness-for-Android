@@ -25,6 +25,8 @@ import java.net.URL;
 
 public class InstallerActivity extends Activity {
 
+    /** 与 assets/dsh-install.sh 的 DSH_VERSION 保持一致。 */
+    static final String DSH_VERSION = "0.4.0-rc.1";
     static final String DSH_ROOT = "/data/local/dsh";
     static final String ROOTFS = DSH_ROOT + "/rootfs";
     static final String ROOTFS_MARK = ROOTFS + "/etc/os-release";
@@ -47,6 +49,7 @@ public class InstallerActivity extends Activity {
     static final int MODE_INSTALL = 1;
     static final int MODE_UNINSTALL = 2;
     static final int MODE_BUSY = 3;
+    static final int MODE_UPGRADE = 4;
 
     final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -68,7 +71,10 @@ public class InstallerActivity extends Activity {
     boolean suMaster = false;
     boolean installed = false;
     boolean panelMode = false;
+    volatile boolean updateAvailable = false;
+    volatile String installedVersion = "";
     int mode = MODE_BUSY;
+    private boolean secondaryVisible = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -156,7 +162,7 @@ public class InstallerActivity extends Activity {
         LauncherUi.statusCard(statusView);
         statusView.setTextColor(getColor(statusColor));
         applyActionColors();
-        LauncherUi.buttonColors(repairView, R.color.surface, R.color.accent);
+        syncSecondary();
         logTitle.setTextColor(getColor(R.color.muted));
         LauncherUi.logCard(logScroll, logView);
     }
@@ -166,6 +172,36 @@ public class InstallerActivity extends Activity {
             LauncherUi.buttonColors(actionButton, R.color.danger_surface, R.color.danger);
         } else {
             LauncherUi.buttonColors(actionButton, R.color.primary, R.color.on_primary);
+        }
+    }
+
+    boolean needsUpgrade() {
+        return installed && updateAvailable;
+    }
+
+    void markUpdated() {
+        installedVersion = DSH_VERSION;
+        updateAvailable = false;
+    }
+
+    /** 次要按钮随状态变化：新版可升级时提供升级，其余情况是修复。 */
+    void syncSecondary() {
+        if (repairView == null) {
+            return;
+        }
+        boolean show = secondaryVisible && (mode == MODE_UNINSTALL
+                || mode == MODE_UPGRADE || mode == MODE_INSTALL);
+        repairView.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) {
+            return;
+        }
+        boolean offerUninstall = mode == MODE_UPGRADE;
+        if (offerUninstall) {
+            repairView.setText("卸载 DSH");
+            LauncherUi.buttonColors(repairView, R.color.danger_surface, R.color.danger);
+        } else {
+            repairView.setText(needsUpgrade() ? "升级 DSH" : "重新安装（修复）");
+            LauncherUi.buttonColors(repairView, R.color.surface, R.color.accent);
         }
     }
 
@@ -190,6 +226,11 @@ public class InstallerActivity extends Activity {
 
     void showRepair(final boolean show) {
         ui.post(new RepairVisibilityPost(this, show));
+    }
+
+    void setSecondaryVisible(boolean show) {
+        secondaryVisible = show;
+        syncSecondary();
     }
 
     int dp(int v) {
@@ -363,7 +404,7 @@ public class InstallerActivity extends Activity {
             c.setInstanceFollowRedirects(true);
             c.setConnectTimeout(15000);
             c.setReadTimeout(120000);
-            c.setRequestProperty("User-Agent", "DSH-Installer/2.0");
+            c.setRequestProperty("User-Agent", "DSH-Installer/2.2");
             int code = c.getResponseCode();
             if (code != 200) {
                 appendLog("  源返回 HTTP " + code);
@@ -471,8 +512,9 @@ public class InstallerActivity extends Activity {
         }
         showLog(true);
         clearLog();
-        setButton("安装中…", false, MODE_BUSY);
-        setStatus("正在安装，请稍候…", Colors.AMBER);
+        boolean upgrading = needsUpgrade();
+        setButton(upgrading ? "升级中…" : "安装中…", false, MODE_BUSY);
+        setStatus(upgrading ? "正在升级，请稍候…" : "正在安装，请稍候…", Colors.AMBER);
         new InstallTask(this).start();
     }
 
